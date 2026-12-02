@@ -248,7 +248,7 @@ impl ImageStore {
         key: &ImageKey,
     ) -> Result<(StoredMetadata, Vec<u8>), ApiError> {
         let object_key = image_object_key(key);
-        let supports_if_match = self.operator.info().full_capability().read_with_if_match;
+        let supports_if_match = self.operator.info().capability().read_with_if_match;
 
         if !supports_if_match {
             // LocalFS has no conditional-read primitive, so serialize the
@@ -304,7 +304,7 @@ impl ImageStore {
         chunk_bytes: usize,
     ) -> Result<(StoredMetadata, opendal::Reader), ApiError> {
         let object_key = image_object_key(key);
-        let supports_if_match = self.operator.info().full_capability().read_with_if_match;
+        let supports_if_match = self.operator.info().capability().read_with_if_match;
 
         for _ in 0..3 {
             let metadata = self.stat(key).await?;
@@ -467,7 +467,7 @@ impl ImageStore {
         metadata: &StoredMetadata,
     ) -> Result<bool, ApiError> {
         let object_key = image_object_key(key);
-        let supports_if_match = self.operator.info().full_capability().read_with_if_match;
+        let supports_if_match = self.operator.info().capability().read_with_if_match;
 
         if supports_if_match {
             let Some(etag) = metadata.etag.as_deref() else {
@@ -509,7 +509,7 @@ impl ImageStore {
         bytes: Bytes,
     ) -> Result<bool, ApiError> {
         let object_key = image_object_key(key);
-        if self.operator.info().full_capability().write_with_if_match {
+        if self.operator.info().capability().write_with_if_match {
             let Some(etag) = expected.etag.as_deref() else {
                 return Ok(false);
             };
@@ -714,7 +714,7 @@ impl ImageStore {
         key: &ImageKey,
         expires_in: Duration,
     ) -> Result<PresignedRequest, ApiError> {
-        if !self.operator.info().full_capability().presign_read {
+        if !self.operator.info().capability().presign_read {
             return Err(ApiError::NotImplemented(
                 "Presigned reads are not supported by this storage backend".to_string(),
             ));
@@ -1325,8 +1325,7 @@ mod tests {
                 .access_key_id("test-access-key")
                 .secret_access_key("test-secret-key"),
         )
-        .expect("S3 builder should be valid")
-        .finish();
+        .expect("S3 builder should be valid");
         let store = ImageStore::new(operator);
 
         let request = store

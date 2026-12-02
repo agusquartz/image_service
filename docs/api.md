@@ -556,7 +556,7 @@ storage backend using its normal permission controls.
 `Idempotency-Key` is optional and accepts 1 to 128 visible ASCII characters.
 Repeating the same key with the same method, destination, and content returns
 the existing job; reusing it for a different request returns `409 Conflict`.
-Queue capacity is bounded by `IMAGE_ASYNC_MAX_JOBS` and
+Queue capacity is configurable through `IMAGE_ASYNC_MAX_JOBS` and
 `IMAGE_ASYNC_MAX_STAGED_BYTES`. Staged objects and SQLite job records must live
 on persistent storage if accepted work must survive container restarts.
 

@@ -170,7 +170,7 @@ Maximum decoder allocation:  256 MiB
 Processing memory budget:   1,056 MiB
 ```
 
-Input/output byte limits, maximum output dimensions, decoder dimensions/allocation, and the global slot maximum are runtime-configurable. The dimension and allocation values above are defaults, not universal ceilings. Set them higher when the host has adequate resources, and raise `IMAGE_PROCESSING_MEMORY_BUDGET_BYTES` to admit the larger estimated working set. This budget is enforced separately from `IMAGE_MAX_CONCURRENCY`, so increasing CPU concurrency alone does not raise the memory budget. `IMAGE_MAX_OUTPUT_BYTES` limits the encoded WebP object, not the temporary RAM needed to decode, resize, and encode it. Values set above the defaults can require substantially more RAM and CPU even when the final WebP is small. The memory budget uses a conservative estimate, not real-time RSS measurement; leave additional container/host headroom for the allocator, HTTP, storage, and other application memory.
+Input/output byte limits, maximum output dimensions, decoder dimensions/allocation, memory budgets, and concurrency are runtime-configurable. There are no project-defined operational ceilings such as a 1 GiB file cap or 256 GiB memory cap: the service accepts values representable by the relevant platform types and Tokio semaphore, subject to checked memory-estimate arithmetic and the configured admission budgets. This allows deployments with large machines to choose larger limits. It does not detect available host or container memory. Set operating limits to match the deployment and raise the processing budget only when the host has adequate resources. The processing budget is enforced separately from `IMAGE_MAX_CONCURRENCY`: the smaller of CPU concurrency and the number of operations admitted by the memory budget determines effective processing concurrency. `IMAGE_MAX_OUTPUT_BYTES` limits the encoded WebP object, not the temporary RAM needed to decode, resize, and encode it. Values above the defaults can require substantially more RAM and CPU even when the final WebP is small. The memory budget uses a conservative estimate, not real-time RSS measurement; leave additional container/host headroom for the allocator, HTTP, storage, and other application memory. Values that overflow the service's memory calculations or exceed Tokio's semaphore capacity reject startup.
 
 ### Per-namespace processing profiles
 
@@ -183,7 +183,7 @@ IMAGE_PROCESSING_PROFILES='{"product":{"max_input_bytes":18874368,"max_output_by
 IMAGE_NAMESPACE_PROFILES='{"products":"product","users":"avatar"}'
 ```
 
-The first object maps profile names to partial processing policies. The second maps a validated namespace to a profile name. For any field the precedence is: profile value, then the matching global environment setting, then the built-in default. For example, an unset input limit defaults to 15 MiB; setting `IMAGE_MAX_INPUT_BYTES=17825792` makes the global value 17 MiB; a profile with `max_input_bytes: 18874368` raises only its assigned namespaces to 18 MiB. A profile without `max_input_bytes` inherits the global value. The HTTP body limit accounts for the largest input limit assigned to any namespace plus multipart overhead; the selected namespace's source-image limit is checked separately. Namespaces without an assignment keep the global policy and report `"profile": "default"` in image information. Profile names use lowercase letters, digits, `-`, and `_`; `default` is reserved. Profile width and height must be set together and each must be `1..=IMAGE_MAX_DECODE_DIMENSION`; input and output byte limits must be positive. Invalid JSON, unknown profile fields, invalid identifiers, or references to undefined profiles reject startup. Changing a profile affects future uploads; stored images are not automatically reprocessed.
+The first object maps profile names to partial processing policies. The second maps a validated namespace to a profile name. For any field the precedence is: profile value, then the matching global environment setting, then the built-in default. For example, an unset input limit defaults to 15 MiB; setting `IMAGE_MAX_INPUT_BYTES=17825792` makes the global value 17 MiB; a profile with `max_input_bytes: 18874368` raises only its assigned namespaces to 18 MiB. A profile without `max_input_bytes` inherits the global value. The HTTP body limit accounts for the largest input limit assigned to any namespace plus multipart overhead; the selected namespace's source-image limit is checked separately. Namespaces without an assignment keep the global policy and report `"profile": "default"` in image information. Profile names use lowercase letters, digits, `-`, and `_`; `default` is reserved. Profile width and height must be set together and each must be within the configured decode dimension limit; input and output byte limits must be positive and fit the platform's `usize`. Invalid JSON, unknown profile fields, invalid identifiers, or references to undefined profiles reject startup. Changing a profile affects future uploads; stored images are not automatically reprocessed.
 
 Profiles are namespace-specific processing rules only. They do not set authentication, allowed input formats, output format, maximum slots, storage backend/prefix, quota, or retention. Those settings currently remain instance-wide (where implemented); per-namespace variants for them are future work.
 
@@ -544,17 +544,17 @@ Example:
 IMAGE_MAX_CONCURRENCY=4
 ```
 
-Invalid, empty, or zero values fall back to the default.
+Must be a positive integer no greater than Tokio's semaphore permit maximum. Invalid values reject startup rather than silently falling back to the default.
 
 ### Upload admission and body budget
 
-`IMAGE_MAX_UPLOADS_IN_FLIGHT` limits concurrent upload admission. Default: `4` (valid range `1..=1024`). `IMAGE_UPLOAD_MEMORY_THRESHOLD_BYTES` sets the per-request in-memory threshold for synchronous `POST`/`PUT` uploads. Default: `8388608` (8 MiB); valid range: any positive byte count. Once observed input bytes cross this threshold, the receiver writes the buffered prefix and remaining chunks to a private `__image_transfer/` staging object. This threshold only selects RAM versus staging; the selected global/profile `IMAGE_MAX_INPUT_BYTES` remains the absolute limit and is enforced against actual bytes regardless of `Content-Length`. Async image-job uploads continue to stream directly to their separate `__image_jobs/` prefix.
+`IMAGE_MAX_UPLOADS_IN_FLIGHT` limits concurrent upload admission. Default: `4`; valid values are positive and no greater than Tokio's semaphore permit maximum. `IMAGE_UPLOAD_MEMORY_THRESHOLD_BYTES` sets the per-request in-memory threshold for synchronous `POST`/`PUT` uploads. Default: `8388608` (8 MiB); it must be a positive integer representable as `usize`. Once observed input bytes cross this threshold, the receiver writes the buffered prefix and remaining chunks to a private `__image_transfer/` staging object. This threshold only selects RAM versus staging; the selected global/profile `IMAGE_MAX_INPUT_BYTES` remains the absolute limit and is enforced against actual bytes regardless of `Content-Length`. Async image-job uploads continue to stream directly to their separate `__image_jobs/` prefix.
 
-Synchronous uploads reserve the smaller of their effective input limit and the memory threshold while receiving. Before a staged source is loaded for image decoding, the service extends that reservation to cover the complete observed source size; if the extra budget is unavailable, it returns `503 Service Unavailable` (service temporarily unavailable) with `Retry-After: 1` and removes the staged source. The reservation stays held through processing. `IMAGE_UPLOAD_MEMORY_BUDGET_BYTES` defaults to four times the largest effective input limit across the global policy and assigned namespace profiles, rounded to 1 MiB units; with the default 15 MiB input limit, that is 60 MiB. The budget must still cover the largest configured input because processing requires the complete source in memory. Reservations are rounded up to 1 MiB per upload and the available budget is rounded down. Async image-job uploads reserve a fixed 5 MiB writer-buffer allowance. When upload admission is exhausted, the request receives `503 Service Unavailable` with `Retry-After: 1` and may be retried.
+Synchronous uploads reserve the smaller of their effective input limit and the memory threshold while receiving. Before a staged source is loaded for image decoding, the service extends that reservation to cover the complete observed source size; if the extra budget is unavailable, it returns `503 Service Unavailable` (service temporarily unavailable) with `Retry-After: 1` and removes the staged source. The reservation stays held through processing. `IMAGE_UPLOAD_MEMORY_BUDGET_BYTES` defaults to four times the largest effective input limit across the global policy and assigned namespace profiles, rounded to 1 MiB units; with the default 15 MiB input limit, that is 60 MiB. It must cover the largest configured input and fit the platform's `usize` and Tokio semaphore limits. The budget must still cover the largest configured input because processing requires the complete source in memory. Reservations are rounded up to 1 MiB per upload and the available budget is rounded down. Async image-job uploads reserve a fixed 5 MiB writer-buffer allowance. When upload admission is exhausted, the request receives `503 Service Unavailable` with `Retry-After: 1` and may be retried.
 
 `IMAGE_UPLOAD_READ_TIMEOUT_SECONDS` limits the entire multipart read. Default: `120`; valid range `1..=86400`. A timeout returns `408 Request Timeout` (request timed out). Partial synchronous staging is scheduled for deletion when a request fails, times out, or is cancelled. Upload admission remains reserved while the source is being processed, even if the client disconnects after CPU work starts; the existing `IMAGE_MAX_CONCURRENCY` continues to limit the encoder separately. The body budget covers compressed source bytes, not decoder buffers, WebP output, an individual HTTP body frame, HTTP/proxy buffers or allocator overhead. Staging bounds the service's retained receive buffer; it does not make image decoding itself streaming. Set container memory limits with those additional costs in mind.
 
-`IMAGE_RESUMABLE_UPLOADS_ENABLED` enables the optional Tus 1.0 API at `/api/image-uploads`. Default: `false`, preserving the current API surface. `IMAGE_RESUMABLE_UPLOAD_TTL_SECONDS` controls the lifetime of sessions; default `86400` seconds (24 hours), valid range `60..=2678400`. `IMAGE_RESUMABLE_UPLOAD_MAX_CHUNK_BYTES` bounds each PATCH body; default `8388608` (8 MiB), valid range `1..=18446744073709551615`. A session requires a known `Upload-Length`, checked against the effective namespace input limit at creation. SQLite stores session status, declared length, confirmed offset, expiry, and chunk checksum/length manifest. Confirmed chunk bytes are separate durable OpenDAL staging objects under the reserved `__image_transfer/resumable/` prefix. Persist both the SQLite database and the configured storage backend to retain sessions across restarts. See the [API guide](api.md#resumable-uploads-tus-10) for the request contract.
+`IMAGE_RESUMABLE_UPLOADS_ENABLED` enables the optional Tus 1.0 API at `/api/image-uploads`. Default: `false`, preserving the current API surface. `IMAGE_RESUMABLE_UPLOAD_TTL_SECONDS` controls the lifetime of sessions; default `86400` seconds (24 hours), valid range `60..=2678400`. `IMAGE_RESUMABLE_UPLOAD_MAX_CHUNK_BYTES` bounds each PATCH body; default `8388608` (8 MiB), valid range is positive `usize`. A session requires a known `Upload-Length`, checked against the effective namespace input limit at creation. SQLite stores session status, declared length, confirmed offset, expiry, and chunk checksum/length manifest. Confirmed chunk bytes are separate durable OpenDAL staging objects under the reserved `__image_transfer/resumable/` prefix. Persist both the SQLite database and the configured storage backend to retain sessions across restarts. See the [API guide](api.md#resumable-uploads-tus-10) for the request contract.
 
 `IMAGE_SHUTDOWN_TIMEOUT_SECONDS` sets the maximum HTTP drain period after SIGINT or SIGTERM. Default: `25`; valid range `1..=3600`. The service stops accepting new connections and waits for active requests until they finish or the deadline expires, then drains the background dispatcher for up to the same timeout. Set the container/orchestrator stop grace period longer than both periods; for example, use `stop_grace_period: 60s` with the default. A job that exceeds the deadline keeps its lease in SQLite; after the lease expires, it can be retried. Tokio blocking image tasks cannot be forcibly cancelled once running; the process exit terminates any remaining work.
 
@@ -576,10 +576,14 @@ a volume. A temporary filesystem for this directory loses queued jobs when
 the container stops.
 
 `IMAGE_BACKGROUND_JOB_CONCURRENCY` limits the number of internal jobs claimed
-at once. Default: `1`; valid range `1..=64`.
+at once. Default: `1`; it must be positive and no greater than Tokio's semaphore
+permit maximum. Choose a value that fits CPU, memory, storage, and database
+capacity.
 
-`IMAGE_ASYNC_MAX_JOBS` bounds active staged-image jobs. Default: `1000`;
-valid range `1..=1000`. `IMAGE_ASYNC_MAX_STAGED_BYTES` bounds the total source
+`IMAGE_ASYNC_MAX_JOBS` bounds active staged-image jobs. Default: `1000`; it must
+be a positive value representable by the platform and SQLite's signed job
+count. This is a configurable queue-capacity control, not a processing
+concurrency setting. `IMAGE_ASYNC_MAX_STAGED_BYTES` bounds the total source
 bytes held by active image-processing jobs. Default: `1073741824` (1 GiB);
 valid range `1..=18446744073709551615`. Admission is recorded transactionally
 with the job after staging. A full queue returns `503 Service Unavailable`
@@ -695,13 +699,13 @@ catalog until its SQLite data is removed; keep the catalog volume persistent.
 
 ### `IMAGE_MAX_INPUT_BYTES`
 
-Maximum source image payload size accepted by upload methods (`POST` and `PUT`), in bytes. The multipart request limit adds 1 MiB for headers and framing. Must be a positive integer.
+Maximum source image payload size accepted by upload methods (`POST` and `PUT`), in bytes. The multipart request limit adds 1 MiB for headers and framing. Must be a positive integer representable as `usize` and must fit the multipart limit arithmetic.
 
 Default: `15728640` bytes (15 MiB), preserving the previous limit.
 
 ### `IMAGE_MAX_OUTPUT_BYTES`
 
-Maximum size of the processed WebP object stored by the service, in bytes. Lossy quality is binary-searched from 100 to 0 using the same resampled image pixels. Must be a positive integer.
+Maximum size of the processed WebP object stored by the service, in bytes. Lossy quality is binary-searched from 100 to 0 using the same resampled image pixels. Must be a positive integer representable as `usize`.
 
 Default: `102400` bytes (100 KiB).
 
@@ -713,17 +717,17 @@ Defaults: `1024` pixels for both width and height.
 
 ### `IMAGE_MAX_DECODE_DIMENSION`
 
-Maximum width or height accepted by the image decoder and maximum configured output side. Must be a positive `u32`; there is no fixed 12,000-pixel ceiling. Raising this value can increase decode, resize, and encode memory sharply. Default: `12000` pixels.
+Maximum width or height accepted by the image decoder and maximum configured output side. Must be a positive `u32`; there is no project-defined pixel ceiling. The image decoder, configured allocation guard, checked memory estimate, and available processing budget determine what can be handled. Raising this value can increase decode, resize, and encode memory sharply.
 
 ### `IMAGE_MAX_DECODE_ALLOCATION_BYTES`
 
-Per-image allocation limit passed to the image decoder. This is a decoder guard, not a cap on the whole process RSS or all temporary processing buffers. Default: `268435456` bytes (256 MiB).
+Per-image allocation limit passed to the image decoder. Must be positive and fit `u64` and the target's `usize`. This is a decoder guard, not a cap on the whole process RSS or all temporary processing buffers. Default: `268435456` bytes (256 MiB).
 
 ### `IMAGE_PROCESSING_MEMORY_BUDGET_BYTES`
 
-Shared weighted admission budget for concurrent image processing, separate from the compressed upload-body budget and `IMAGE_MAX_CONCURRENCY`. Each operation reserves an estimate of `2 × IMAGE_MAX_DECODE_ALLOCATION_BYTES + 16 × maximum_output_width × maximum_output_height` bytes, rounded up to 1 MiB units; work waits for enough budget before entering the blocking processor. Startup rejects a budget that cannot fit one operation under the largest configured global/profile bounds. The estimate is a scheduling safeguard, not a promise that actual RSS will remain below this number.
+Shared weighted admission budget for concurrent image processing, separate from the compressed upload-body budget and `IMAGE_MAX_CONCURRENCY`. It must fit at least one configured operation and the semaphore's permit capacity. Each operation reserves an estimate of `2 × IMAGE_MAX_DECODE_ALLOCATION_BYTES + 16 × maximum_output_width × maximum_output_height` bytes, rounded up to 1 MiB units; work waits for enough budget before entering the blocking processor. Startup rejects a budget that cannot fit one operation or whose estimate/permit conversion overflows. The estimate is a scheduling safeguard, not a promise that actual RSS will remain below this number.
 
-Default: `1107296256` bytes (1,056 MiB), which permits two operations with the default 256 MiB decoder allocation and 1024×1024 maximum output bounds. If you increase the decoder limit or maximum dimensions, increase this budget too. Raising `IMAGE_MAX_CONCURRENCY` alone does not expand it.
+Default: `1107296256` bytes (1,056 MiB), which permits two operations with the default 256 MiB decoder allocation and 1024×1024 maximum output bounds. If you increase the decoder limit or maximum dimensions, increase this budget too. Raising `IMAGE_MAX_CONCURRENCY` alone does not expand it. There is no project-defined budget ceiling; configure it for the deployment and leave adequate RSS headroom. The service does not measure RAM or cgroup limits automatically.
 
 ### `IMAGE_PROCESSING_PROFILES` and `IMAGE_NAMESPACE_PROFILES`
 

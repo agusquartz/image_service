@@ -23,7 +23,7 @@ pub(super) fn load(largest_input: usize) -> io::Result<TransferSettings> {
         "IMAGE_MAX_UPLOADS_IN_FLIGHT",
         DEFAULT_MAX_UPLOADS_IN_FLIGHT,
         1,
-        1024,
+        tokio::sync::Semaphore::MAX_PERMITS,
     )?;
     let default_upload_budget = largest_input
         .div_ceil(UPLOAD_BUDGET_UNIT_BYTES)

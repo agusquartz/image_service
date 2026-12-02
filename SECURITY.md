@@ -79,3 +79,27 @@ appropriate.
 Image Service depends on third-party Rust crates and native image-processing components.
 
 If a vulnerability originates entirely in an upstream dependency, reports are still useful when the issue is exploitable through Image Service. The project may coordinate remediation through a dependency update or upstream fix.
+
+## Automated Supply-Chain Checks
+
+Pull requests and pushes to `main` and `develop` run `cargo-deny` against the
+locked workspace dependency graph. The check rejects known vulnerable or yanked
+crates, unapproved licenses, and dependencies from unrecognized registries or
+Git sources. Multiple versions are reported as warnings for maintainers to
+review; a justified exception must be narrow, documented, and include a reason
+and removal condition.
+
+The same CI workflow builds the runtime container, scans operating-system and
+crate packages with Trivy, and fails for fixed or unfixed Critical/High findings
+only when a fix is available (`ignore-unfixed` is enabled). It also generates
+an SPDX JSON SBOM for the exact runtime image and uploads it as a 30-day Actions
+artifact. This is a CI artifact, not a signed release attestation, and it is not
+published as a container tag.
+
+GitHub Actions used by the workflows are pinned to full commit SHAs. Dependabot
+checks Cargo dependencies and GitHub Actions weekly and opens update pull
+requests; maintainers review and merge those updates through the normal CI.
+These checks reduce supply-chain risk but do not prove that every dependency is
+safe or that the built image has no vulnerabilities. Findings must be assessed
+for reachability and deployment impact, then fixed or recorded as a specific,
+time-bounded exception.

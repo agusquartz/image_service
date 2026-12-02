@@ -220,11 +220,12 @@ pub(super) struct ProcessingSettings {
 }
 
 pub(super) fn load() -> io::Result<ProcessingSettings> {
-    let max_concurrency = std::env::var("IMAGE_MAX_CONCURRENCY")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_MAX_CONCURRENCY);
+    let max_concurrency = parse_bounded_usize(
+        "IMAGE_MAX_CONCURRENCY",
+        DEFAULT_MAX_CONCURRENCY,
+        1,
+        tokio::sync::Semaphore::MAX_PERMITS,
+    )?;
     let max_decode_dimension = parse_bounded_u32(
         "IMAGE_MAX_DECODE_DIMENSION",
         DEFAULT_MAX_DECODE_DIMENSION,

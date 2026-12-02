@@ -16,11 +16,21 @@ pub(super) struct JobSettings {
 
 pub(super) fn load() -> io::Result<JobSettings> {
     let database_path = configured_path("IMAGE_JOB_DB_PATH", "jobs.sqlite3", None)?;
-    let background_concurrency = parse_bounded_usize("IMAGE_BACKGROUND_JOB_CONCURRENCY", 1, 1, 64)?;
+    let background_concurrency = parse_bounded_usize(
+        "IMAGE_BACKGROUND_JOB_CONCURRENCY",
+        1,
+        1,
+        tokio::sync::Semaphore::MAX_PERMITS,
+    )?;
     let background_idle_seconds =
         parse_bounded_u64("IMAGE_BACKGROUND_IDLE_SECONDS", 30, 0, 86_400)?;
     let retention_days = parse_bounded_u64("IMAGE_JOB_RETENTION_DAYS", 30, 1, 3650)?;
-    let async_image_max_jobs = parse_bounded_usize("IMAGE_ASYNC_MAX_JOBS", 1000, 1, 1000)?;
+    let async_image_max_jobs = parse_bounded_usize(
+        "IMAGE_ASYNC_MAX_JOBS",
+        1000,
+        1,
+        usize::try_from(i64::MAX).unwrap_or(usize::MAX),
+    )?;
     let async_image_max_bytes =
         parse_bounded_u64("IMAGE_ASYNC_MAX_STAGED_BYTES", 1_073_741_824, 1, u64::MAX)?;
     let storage_usage_enabled = parse_bool_env("IMAGE_STORAGE_USAGE_ENABLED", false)?;

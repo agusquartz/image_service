@@ -299,9 +299,10 @@ The dispatcher checks these gates before claiming every job:
    dependencies have succeeded, and a worker slot is available.
 
 The dispatcher polls at a one-second interval. `IMAGE_BACKGROUND_JOB_CONCURRENCY`
-sets the maximum number of simultaneously claimed jobs (default `1`, range
-`1..=64`). This is a bound on concurrent jobs, not on the number of persisted
-jobs.
+sets the maximum number of simultaneously claimed jobs (default `1`, up to
+Tokio's semaphore permit maximum). This is a bound on concurrent jobs, not on
+the number of persisted jobs. Configure it for the deployment's CPU, memory,
+storage, and database capacity.
 
 Gates apply before a job is claimed; they do not preempt a running job. The
 inventory handler also checkpoints every 250 indexed objects and waits for the

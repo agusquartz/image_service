@@ -230,7 +230,7 @@ docker pull ghcr.io/agusquartz/image_service:$RELEASE_TAG-linux-amd64
 docker pull ghcr.io/agusquartz/image_service:$RELEASE_TAG-linux-arm64
 ```
 
-Version releases also update `latest`; ordinary pushes and merges do not publish releases. The standalone executables are dynamically linked GNU/Linux binaries built against Debian 12 and need a compatible glibc on the host. The container images carry their matching runtime libraries and are the more portable option across Linux distributions. Before Docker distribution is merged to `main`, the `v0.1.0` release does not contain GHCR images; versioned container tags appear on subsequent releases.
+Version releases also update `latest`; ordinary pushes and merges do not publish releases. The standalone executables are dynamically linked GNU/Linux binaries built against Debian 12 and need a compatible glibc on the host. The container images use a Debian 13 Distroless runtime, which provides the required runtime libraries while remaining compatible with binaries built against the older Debian 12 glibc baseline. Containers are the more portable option across Linux distributions. Before Docker distribution is merged to `main`, the `v0.1.0` release does not contain GHCR images; versioned container tags appear on subsequent releases.
 
 After the first image is published, set the GHCR package visibility to **Public** if customers should be able to pull it without registry credentials. Until then, GHCR may require authentication even though the repository itself is public.
 
