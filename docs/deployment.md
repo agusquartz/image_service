@@ -234,24 +234,24 @@ Version releases also update `latest`; ordinary pushes and merges do not publish
 
 After the first image is published, set the GHCR package visibility to **Public** if customers should be able to pull it without registry credentials. Until then, GHCR may require authentication even though the repository itself is public.
 
-The filesystem endpoint smoke test exercises the private/private default, public-read/private-write, private-read/public-write, explicitly unprotected policies, and explicitly public metrics; missing-key and removed-setting startup failures; rate-limit `429`/`Retry-After`; request IDs; authenticated-by-default Prometheus metrics; POST create-only behavior; PUT replacement; GET, HEAD, info, listing, slot/resource DELETE; processing profiles; and invalid configuration. It needs Docker, `curl`, Python 3, and a local test image:
+The filesystem endpoint smoke test exercises the private/private default, public-read/private-write, private-read/public-write, explicitly unprotected policies, and explicitly public metrics; missing-key and removed-setting startup failures; rate-limit `429`/`Retry-After`; request IDs; authenticated-by-default Prometheus metrics; POST create-only behavior; PUT replacement; GET, HEAD, info, listing, slot/resource DELETE; processing profiles; invalid configuration; concurrent upload/delete races; client cancellation; and graceful shutdown during an active upload. It needs Docker, `curl`, and Python 3:
 
 ```bash
 docker build -t image-service:local .
-bash scripts/smoke_test.sh image-service:local ./TEST_IMAGE_ORIGINAL.png
+bash scripts/smoke_test.sh image-service:local
 ```
 
-The image file is a local fixture and is excluded from Git and the Docker build context. Pass another local PNG/JPEG path as the script's second argument when needed.
+When the default local fixture `TEST_IMAGE_ORIGINAL.png` is absent, the script generates a deterministic PNG in its temporary directory and removes it on exit. This keeps private/local test images out of Git while allowing clean checkouts and CI to run the same checks. Pass another local PNG/JPEG path as the script's second argument when you want to test a specific image.
 
 ### MinIO S3-compatible smoke test
 
-The MinIO test starts a MinIO-compatible server and Image Service on a private Docker network. Both use ephemeral containers and a `tmpfs` object directory; the script removes the containers and network on exit. It checks create-only and replace uploads, concurrent external S3 writes against GET snapshots (body and ETag must identify the same version), stale conditional validators, S3 GET/HEAD, metadata-bearing listings including a legacy slot above the configured limit, a namespace-specific processing profile, direct download through a presigned URL, slot deletion, and recursive resource-level deletion. The resource deletion test verifies idempotence and confirms that objects under a similarly named resource are preserved.
+The MinIO test starts a MinIO-compatible server and Image Service on a private Docker network. Both use ephemeral containers and a `tmpfs` object directory; the script removes the containers and network on exit. It checks create-only and replace uploads, concurrent external S3 writes against GET snapshots (body and ETag must identify the same version), stale conditional validators, S3 GET/HEAD, metadata-bearing listings including a legacy slot above the configured limit, a namespace-specific processing profile, direct download through a presigned URL, slot deletion, recursive resource-level deletion, upload/delete races, and client cancellation. It also pauses MinIO to simulate an unavailable S3 dependency: liveness must remain healthy, readiness must return `503 Service Unavailable`, and storage reads must recover after MinIO resumes. The resource deletion test verifies idempotence and confirms that objects under a similarly named resource are preserved.
 
 ```bash
 bash scripts/verify_phase1_phase2.sh ./TEST_IMAGE_ORIGINAL.png
 ```
 
-The combined script builds the Distroless service image, runs the filesystem smoke test, pulls the MinIO-compatible test image if needed, and runs the S3-compatible smoke test. Both test backends use volatile storage and clean up their containers. Set `MINIO_IMAGE` to use a different MinIO-compatible image and `IMAGE_SERVICE_IMAGE` to choose the service image tag. The individual scripts can also be run separately.
+The combined script builds the Distroless service image, runs the filesystem smoke test, pulls the MinIO-compatible test image if needed, and runs the S3-compatible smoke test. Both test backends use volatile storage and clean up their containers. Set `MINIO_IMAGE` to use a different MinIO-compatible image and `IMAGE_SERVICE_IMAGE` to choose the service image tag. The individual scripts can also be run separately. GitHub Actions runs both scripts on pushes and pull requests targeting `main` or `develop`; CI uses the generated fixture and does not require the local `TEST_IMAGE_ORIGINAL.png`.
 
 Both smoke scripts also send invalid bytes to an occupied POST slot to verify the early `409 Conflict` (resource already exists) preflight, issue slot/resource DELETE while a rate-limited upload is still in progress, and cancel a separate upload. They verify that stale uploads return `409 Conflict` and cannot recreate deleted content, and that a cancelled upload leaves no stored object.
 
