@@ -6,7 +6,7 @@
 
 **A self-hosted, single-tenant image processing and storage service built with Rust and Axum.**
 
-Image Service validates and decodes uploaded images with defensive limits, then stores WebP within the configured output-size limit. A valid static WebP that already has the target dimensions, needs no orientation transform, and fits the byte limit is preserved as-is. Other inputs are cropped, resized, or encoded only as needed; output uses the configured target dimensions unless further downscaling is needed to meet the byte limit.
+Image Service validates and decodes uploaded images with defensive limits, then stores WebP within the configured output-size limit. `IMAGE_OUTPUT_WIDTH` and `IMAGE_OUTPUT_HEIGHT` are maximum dimensions, not an exact canvas: an image that fits both is not enlarged or cropped. For example, 1024×576 fits within the default 1024×1024 bounds and keeps its aspect ratio. If either side exceeds its maximum, the image is center-cropped to the configured aspect ratio and resized down only if needed to fit the bounds. A static WebP that already fits the dimensions and byte limit and needs no orientation transform is preserved as-is.
 
 Storage is provided through OpenDAL. The currently compiled backends are local filesystem and S3/S3-compatible object storage. HTTP handling, image processing, application orchestration, validation, and storage are intentionally separated so additional processing policies and storage backends can be added without coupling them to the HTTP layer.
 
@@ -149,9 +149,9 @@ The version currently on `main` is used in production by two companies running a
 - WebP output.
 - Configurable input byte limit (15 MiB by default).
 - Configurable WebP output byte limit (100 KiB by default).
-- Configurable target output dimensions (1024×1024 by default, center-cropped without distortion; further downscaled only if needed to meet the byte limit).
+- Configurable maximum output dimensions (1024×1024 by default; images within both bounds keep their dimensions; images over either bound are center-cropped to the configured aspect ratio and resized down if needed; never upscaled).
 - Optional named WebP processing profiles assigned by namespace; profiles override only explicitly configured input/output limits or dimensions and inherit the existing global settings for the rest.
-- Lossy WebP quality search from the same resampled pixels to meet the maximum output byte limit.
+- Lossy WebP quality search from the processed pixels to meet the maximum output byte limit; dimensions shrink further only if quality 0 is insufficient.
 - Valid WebP inputs that already meet the configured dimensions and byte limit pass through without lossy re-encoding.
 - Configurable decoder width, height, and allocation defaults with weighted processing-memory admission.
 - Limited concurrent image-processing jobs.
@@ -425,9 +425,9 @@ RUST_LOG
 
 Tus upload-session routes are disabled unless `IMAGE_RESUMABLE_UPLOADS_ENABLED=true`; `/metrics` is disabled unless `IMAGE_METRICS_ENABLED=true`. `IMAGE_STORAGE_*` also covers backend-specific OpenDAL options.
 
-Input/output byte limits, target output dimensions, decoder safety limits, and the global maximum slot number for new images can be configured at runtime. Input defaults to 15 MiB for compatibility, output defaults to 100 KiB, and new slots default to `1..=5` (`IMAGE_MAX_SLOTS` accepts `1..=255`). Existing higher slots remain readable and deletable after lowering the setting; PUT can replace them but cannot create them. If quality 0 at the target dimensions still exceeds the byte limit, the service reduces dimensions while preserving the target aspect ratio. Decoder dimension and allocation defaults are 12,000 px and 256 MiB; the weighted processing memory budget defaults to 1,056 MiB for two concurrent 1024×1024 operations. These are configurable safeguards, not automatic measurements of host RAM; increasing dimensions, allocation limits, or concurrency requires planning for additional hardware use. Image GET and HEAD responses default to a 60-second cache lifetime; set `IMAGE_CACHE_TTL_SECONDS=0` to emit `Cache-Control: no-store`.
+Input/output byte limits, maximum output width/height, decoder safety limits, and the global maximum slot number for new images can be configured at runtime. Input defaults to 15 MiB for compatibility, output defaults to 100 KiB, and new slots default to `1..=5` (`IMAGE_MAX_SLOTS` accepts `1..=255`). Existing higher slots remain readable and deletable after lowering the setting; PUT can replace them but cannot create them. Images within both dimension bounds keep their dimensions; if either bound is exceeded, the image is center-cropped to the configured aspect ratio and resized down only if needed to fit. If quality 0 still exceeds the byte limit, the service further reduces dimensions. Decoder dimension and allocation defaults are 12,000 px and 256 MiB; the weighted processing memory budget defaults to 1,056 MiB for two concurrent maximum-size 1024×1024 operations. These are configurable safeguards, not automatic measurements of host RAM; increasing dimensions, allocation limits, or concurrency requires planning for additional hardware use. Image GET and HEAD responses default to a 60-second cache lifetime; set `IMAGE_CACHE_TTL_SECONDS=0` to emit `Cache-Control: no-store`.
 
-Processing profiles are optional. With no profile assigned, the current global environment settings remain in effect. A profile can override the input byte limit, WebP output byte limit, and/or target dimensions for selected namespaces; omitted profile fields inherit the corresponding global value, which itself falls back to the built-in default. See [Configuration](docs/configuration.md) for the JSON environment variable format.
+Processing profiles are optional. With no profile assigned, the current global environment settings remain in effect. A profile can override the input byte limit, WebP output byte limit, and/or maximum output dimensions for selected namespaces; omitted profile fields inherit the corresponding global value, which itself falls back to the built-in default. See [Configuration](docs/configuration.md) for the JSON environment variable format.
 
 Opt-in Tus resumable upload sessions and HTTP byte-range downloads are documented in the [API guide](docs/api.md). Tus is disabled by default; its SQLite database stores session state, offsets and checksums while confirmed chunks live in durable OpenDAL staging. GET streams bounded chunks from storage, and supported `Range` requests read only the requested byte interval. Stream concurrency and chunk size are configurable per instance.
 
@@ -444,6 +444,7 @@ See [Configuration](docs/configuration.md).
 - [Client Examples](docs/clients.md) — cURL, JavaScript Fetch, Java, Python, and Rust.
 - [Security](docs/security.md) — current safeguards, trust boundaries, and production security considerations.
 - [Deployment](docs/deployment.md) — running from source, release builds, storage configuration, and production deployment guidance.
+- [Performance Benchmarks](bench/README.md) — how to run the local and capacity benchmark harnesses, interpret results, and review exploratory measurements.
 - [Roadmap](ROADMAP.md) — storage evolution, processing profiles, configuration, observability, and future architecture.
 
 ## Roadmap
@@ -452,7 +453,7 @@ Implemented capabilities are listed above and documented in the linked guides. R
 
 - Immutable, content-versioned image URLs with long-lived cache headers.
 - Additional output formats.
-- More image operations; profiles already apply input/output limits and target dimensions by namespace. Future per-namespace policy work means auth, formats, slot limits, storage routing, quotas, and retention.
+- More image operations; profiles already apply input/output limits and maximum output dimensions by namespace. Future per-namespace policy work means auth, formats, slot limits, storage routing, quotas, and retention.
 - Distributed rate limiting and per-namespace quotas; current rate limits are in-memory per process.
 - OpenTelemetry and image-processing/storage metrics; current `/metrics` covers HTTP request counts, HTTP duration, and rate-limited requests only.
 - Remote worker dispatch and direct-to-object-storage uploads.

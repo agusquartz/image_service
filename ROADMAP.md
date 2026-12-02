@@ -57,7 +57,7 @@ OpenDAL storage abstraction    yes
 Runtime-selectable storage     yes
 Atomic filesystem writes       yes
 
-WebP reduction                 yes (valid WebP inputs meeting exact target dimensions and output byte limit pass through without lossy re-encoding; all inputs are still fully decoded/validated)
+WebP reduction                 yes (valid WebP inputs within both maximum output dimensions and byte limit pass through without lossy re-encoding; all inputs are still fully decoded/validated)
 Configurable image limits      yes (input/output bytes, output width/height)
 Read/write authentication      yes (both private by default; API key required at startup)
 Read/write rate limits        yes (per socket IP, configurable fixed windows)
@@ -110,7 +110,7 @@ This means the HTTP, processing, and application layers do not need to know whet
 
 ## Implemented: Processing Profiles
 
-Phase 3 adds optional named WebP processing profiles through `IMAGE_PROCESSING_PROFILES`, assigned to namespaces with `IMAGE_NAMESPACE_PROFILES`. A profile can override only the input byte limit, output byte limit, and target dimensions. Each omitted field inherits its matching global setting, then the built-in default. Namespaces without a profile keep the existing global behavior, so profiles remain opt-in and backward compatible. These are namespace-specific **image processing** rules; they do not configure authentication, allowed source formats, slot limits, storage backend/prefix, quotas, or retention.
+Phase 3 adds optional named WebP processing profiles through `IMAGE_PROCESSING_PROFILES`, assigned to namespaces with `IMAGE_NAMESPACE_PROFILES`. A profile can override only the input byte limit, output byte limit, and maximum output dimensions. Each omitted field inherits its matching global setting, then the built-in default. Namespaces without a profile keep the existing global behavior, so profiles remain opt-in and backward compatible. These are namespace-specific **image processing** rules; they do not configure authentication, allowed source formats, slot limits, storage backend/prefix, quotas, or retention.
 
 Verification covers profile overrides and fallback behavior in unit tests, profile-specific input limits and inherited global limits in LocalFS smoke tests, and namespace profile processing in MinIO smoke tests. The tested Docker containers use ephemeral storage and are removed after the run. See [configuration](docs/configuration.md#per-namespace-processing-profiles) and [deployment testing](docs/deployment.md) for configuration and commands.
 
@@ -217,7 +217,7 @@ should not be introduced unless OpenDAL cannot provide a required capability.
 
 ### Processing Policy Beyond Global Output Settings
 
-Global input/output byte limits, target output dimensions, decoder dimension/allocation limits, and weighted processing-memory admission are runtime-configurable. Their defaults preserve the previous safeguards: 12,000 pixels, 256 MiB per decoder allocation, and a 1,056 MiB processing budget for two concurrent 1024×1024 operations. If the byte limit cannot be met at the target dimensions, output dimensions are reduced while preserving the target aspect ratio. Supported image formats remain compile-time selected.
+Global input/output byte limits, maximum output width/height, decoder dimension/allocation limits, and weighted processing-memory admission are runtime-configurable. Their defaults preserve the previous safeguards: 12,000 pixels, 256 MiB per decoder allocation, and a 1,056 MiB processing budget for two concurrent maximum-size 1024×1024 outputs. Images inside both output bounds keep their dimensions; when either bound is exceeded, the service center-crops to the configured aspect ratio and downscales only if needed to fit. If the byte limit cannot be met, output dimensions are further reduced while preserving the cropped aspect ratio. Supported image formats remain compile-time selected.
 
 For example:
 
@@ -251,7 +251,7 @@ jpeg
 png
 ```
 
-Namespace-selected WebP processing profiles are implemented; unmapped namespaces keep the current global settings, and profile fields can override input/output byte limits and exact target dimensions. Selecting a different output format remains future work.
+Namespace-selected WebP processing profiles are implemented; unmapped namespaces keep the current global settings, and profile fields can override input/output byte limits and maximum output dimensions. Selecting a different output format remains future work.
 
 For example:
 
@@ -264,7 +264,7 @@ avatars  -> WebP, max 100 KiB, 512 × 512
 
 ### More Image Operations
 
-The upload pipeline already normalizes source orientation and center-crops to the configured output aspect ratio. Further processing capabilities could include:
+The upload pipeline normalizes source orientation, leaves images within both maximum dimensions untouched, and center-crops only when either bound is exceeded. Further processing capabilities could include:
 
 - Thumbnail generation.
 - Additional fixed-size derivatives.

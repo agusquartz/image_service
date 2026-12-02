@@ -149,13 +149,13 @@ Slots use two-digit formatting in storage object keys:
 
 ## Image Processing Strategy
 
-The service targets the configured WebP dimensions and enforces a maximum encoded byte size. Defaults are:
+The service enforces maximum WebP width/height bounds and a maximum encoded byte size. Defaults are:
 
 ```text
-1024 × 1024 px; 100 KiB
+1024 × 1024 px maximum; 100 KiB
 ```
 
-The source is center-cropped to the target aspect ratio and resampled to the configured target dimensions. This crops the sides when needed and never distorts the image by changing its aspect ratio. The same resampled pixels are encoded repeatedly at different lossy WebP qualities; a binary search selects the highest quality that fits the byte limit. If quality 0 still exceeds the limit, the service reduces dimensions in further steps, always resizing from the original cropped pixels and keeping the target aspect ratio.
+`IMAGE_OUTPUT_WIDTH` and `IMAGE_OUTPUT_HEIGHT` are independent maximum bounds, not an exact canvas. Images that fit both bounds keep their dimensions and are never enlarged or cropped; for example, a 1024×576 image is valid under the default 1024×1024 bounds. If either bound is exceeded, the service center-crops to the configured aspect ratio and resizes down only if needed to fit both bounds. The same decoded source pixels are encoded repeatedly at different lossy WebP qualities; a binary search selects the highest quality that fits the byte limit. If quality 0 still exceeds the limit, the service reduces dimensions in further steps while preserving the cropped source aspect ratio and resampling from the decoded pixels.
 
 WebP quality can be reduced all the way to `0`. The service reduces dimensions only when needed to fit the byte limit, and returns `422` only if the configured limit is too small even for a 1×1 WebP image.
 
@@ -164,17 +164,17 @@ The default processing settings and current decoder safety limits are:
 ```text
 Maximum source image:         15 MiB
 Maximum output image:        100 KiB
-Target output dimensions:    1024 × 1024 px
+Maximum output dimensions:   1024 × 1024 px
 Maximum decoder dimension:   12,000 px
 Maximum decoder allocation:  256 MiB
 Processing memory budget:   1,056 MiB
 ```
 
-Input/output byte limits, target output dimensions, decoder dimensions/allocation, and the global slot maximum are runtime-configurable. The dimension and allocation values above are defaults, not universal ceilings. Set them higher when the host has adequate resources, and raise `IMAGE_PROCESSING_MEMORY_BUDGET_BYTES` to admit the larger estimated working set. This budget is enforced separately from `IMAGE_MAX_CONCURRENCY`, so increasing CPU concurrency alone does not raise the memory budget. `IMAGE_MAX_OUTPUT_BYTES` limits the encoded WebP object, not the temporary RAM needed to decode, crop, resize, and encode it. Values set above the defaults can require substantially more RAM and CPU even when the final WebP is small. The memory budget uses a conservative estimate, not real-time RSS measurement; leave additional container/host headroom for the allocator, HTTP, storage, and other application memory.
+Input/output byte limits, maximum output dimensions, decoder dimensions/allocation, and the global slot maximum are runtime-configurable. The dimension and allocation values above are defaults, not universal ceilings. Set them higher when the host has adequate resources, and raise `IMAGE_PROCESSING_MEMORY_BUDGET_BYTES` to admit the larger estimated working set. This budget is enforced separately from `IMAGE_MAX_CONCURRENCY`, so increasing CPU concurrency alone does not raise the memory budget. `IMAGE_MAX_OUTPUT_BYTES` limits the encoded WebP object, not the temporary RAM needed to decode, resize, and encode it. Values set above the defaults can require substantially more RAM and CPU even when the final WebP is small. The memory budget uses a conservative estimate, not real-time RSS measurement; leave additional container/host headroom for the allocator, HTTP, storage, and other application memory.
 
 ### Per-namespace processing profiles
 
-Processing profiles are optional. If neither profile variable is configured, processing remains exactly on the existing global policy. Profiles currently support WebP output and can override the input byte limit, output byte limit, and target dimensions for selected namespaces. Every omitted profile field inherits its matching global setting (`IMAGE_MAX_INPUT_BYTES`, `IMAGE_MAX_OUTPUT_BYTES`, `IMAGE_OUTPUT_WIDTH`, or `IMAGE_OUTPUT_HEIGHT`). Each global setting in turn uses its built-in default when unset. Slot maximum and processing concurrency remain global.
+Processing profiles are optional. If neither profile variable is configured, processing remains exactly on the existing global policy. Profiles currently support WebP output and can override the input byte limit, output byte limit, and maximum output dimensions for selected namespaces. Every omitted profile field inherits its matching global setting (`IMAGE_MAX_INPUT_BYTES`, `IMAGE_MAX_OUTPUT_BYTES`, `IMAGE_OUTPUT_WIDTH`, or `IMAGE_OUTPUT_HEIGHT`). Each global setting in turn uses its built-in default when unset. Slot maximum and processing concurrency remain global.
 
 Configure profile definitions and namespace assignments as JSON objects:
 
@@ -694,7 +694,7 @@ Default: `102400` bytes (100 KiB).
 
 ### `IMAGE_OUTPUT_WIDTH` and `IMAGE_OUTPUT_HEIGHT`
 
-Exact output width and height in pixels. The service center-crops the input to match this aspect ratio and resamples once to these dimensions without distortion. Each value must be between `1` and `IMAGE_MAX_DECODE_DIMENSION`; profiles follow the same bound.
+Maximum output width and height in pixels. These are independent bounds, not exact dimensions: images within both limits keep their source dimensions, while exceeding either limit triggers a center crop to this aspect ratio and a downscale only if the cropped image still exceeds a bound. The service never enlarges an image to fill the bounds. Each value must be between `1` and `IMAGE_MAX_DECODE_DIMENSION`; profiles follow the same bound.
 
 Defaults: `1024` pixels for both width and height.
 
@@ -708,9 +708,9 @@ Per-image allocation limit passed to the image decoder. This is a decoder guard,
 
 ### `IMAGE_PROCESSING_MEMORY_BUDGET_BYTES`
 
-Shared weighted admission budget for concurrent image processing, separate from the compressed upload-body budget and `IMAGE_MAX_CONCURRENCY`. Each operation reserves an estimate of `2 × IMAGE_MAX_DECODE_ALLOCATION_BYTES + 16 × output_width × output_height` bytes, rounded up to 1 MiB units; work waits for enough budget before entering the blocking processor. Startup rejects a budget that cannot fit one operation under the largest configured global/profile target. The estimate is a scheduling safeguard, not a promise that actual RSS will remain below this number.
+Shared weighted admission budget for concurrent image processing, separate from the compressed upload-body budget and `IMAGE_MAX_CONCURRENCY`. Each operation reserves an estimate of `2 × IMAGE_MAX_DECODE_ALLOCATION_BYTES + 16 × maximum_output_width × maximum_output_height` bytes, rounded up to 1 MiB units; work waits for enough budget before entering the blocking processor. Startup rejects a budget that cannot fit one operation under the largest configured global/profile bounds. The estimate is a scheduling safeguard, not a promise that actual RSS will remain below this number.
 
-Default: `1107296256` bytes (1,056 MiB), which permits two operations with the default 256 MiB decoder allocation and 1024×1024 target. If you increase the decoder limit or target dimensions, increase this budget too. Raising `IMAGE_MAX_CONCURRENCY` alone does not expand it.
+Default: `1107296256` bytes (1,056 MiB), which permits two operations with the default 256 MiB decoder allocation and 1024×1024 maximum output bounds. If you increase the decoder limit or maximum dimensions, increase this budget too. Raising `IMAGE_MAX_CONCURRENCY` alone does not expand it.
 
 ### `IMAGE_PROCESSING_PROFILES` and `IMAGE_NAMESPACE_PROFILES`
 

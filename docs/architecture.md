@@ -35,7 +35,7 @@ crates/
 │   ├── state.rs
 │   └── images/                   # Image API and storage adapters; enabled by `images`
 ├── processor-contract/src/       # Processor capability and in-process request/result types
-├── processor-image/src/          # Decode, crop, resize, WebP encoding
+├── processor-image/src/          # Decode, bounded resize, WebP encoding
 ├── job-scheduler/src/            # SQLite/WAL job catalog, leases, retries, local dispatcher
 └── worker-protocol/src/          # Versioned worker/job/storage-reference DTOs
 ```
@@ -208,10 +208,10 @@ Responsibilities:
 - Apply decoder safety limits.
 - Resolve the optional namespace processing profile, inheriting unspecified values from global configuration.
 - Decode source images.
-- Preserve a fully validated WebP unchanged when its orientation and dimensions already match policy and its bytes fit the output limit.
+- Preserve a fully validated WebP unchanged when its orientation is normal, both dimensions are within policy bounds, and its bytes fit the output limit.
 - Encode non-WebP inputs to WebP; re-encode WebP only when output dimensions or byte limits require it.
 - Reduce WebP quality.
-- Crop or resize images only when necessary.
+- Preserve dimensions within both maximum bounds; when either is exceeded, center-crop to the configured aspect ratio and downscale only if needed to fit.
 - Enforce the final output-size target.
 - Move CPU-heavy work away from the async executor.
 - Respect the image-processing concurrency limit.
@@ -229,7 +229,7 @@ source bytes -> detect format/MIME -> decode and validate
            compliant static WebP             needs adjustment
                     |                         |
                     v                         v
-           reuse original bytes        crop/resize/encode
+           reuse original bytes        bounded resize/encode
                                \             /
                                 v           v
                                  stored WebP
@@ -332,7 +332,7 @@ Reduction Layer
   +----> Verify MIME
   +----> Decode with safety limits
   +----> Keep compliant static WebP bytes unchanged
-  +----> Otherwise crop/resize only if dimensions require it
+  +----> Otherwise center-crop only if either dimension exceeds its maximum, then downscale only if needed
   +----> Encode non-WebP, or re-encode WebP if limits require it
   +----> Reduce quality/dimensions only as needed for the byte limit
   |
