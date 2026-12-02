@@ -51,12 +51,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
-[[ -f "$image_file" ]] || fail "test image not found: $image_file"
+if [[ ! -f "$image_file" ]]; then
+    if [[ "$image_file" != "$repo_dir/TEST_IMAGE_ORIGINAL.png" ]]; then
+        fail "test image not found: $image_file"
+    fi
+    image_file="$tmp_dir/smoke-fixture.png"
+    python3 "$repo_dir/scripts/create_smoke_fixture.py" "$image_file"
+    echo "Generated a temporary smoke-test image fixture."
+fi
 docker image inspect "$image_name" >/dev/null 2>&1 || fail "service image not found: $image_name (build it first)"
 docker image inspect "$minio_image" >/dev/null 2>&1 || fail "MinIO image not found: $minio_image (pull it first)"
 
 docker network create "$network" >/dev/null
-docker run --detach --rm \
+docker run --detach \
     --name "$minio_name" \
     --network "$network" \
     --tmpfs /data:rw,nosuid,size=512m,mode=1777 \
@@ -165,6 +172,35 @@ status="$(curl --silent --dump-header "$tmp_dir/head.headers" --output /dev/null
     --head "$image_route")"
 [[ "$status" == 200 ]] || fail "MinIO-backed HEAD returned HTTP $status"
 grep -qi '^Content-Length: [1-9][0-9]*' "$tmp_dir/head.headers" || fail "MinIO-backed HEAD omitted Content-Length"
+
+# Freeze MinIO briefly to simulate an unavailable S3 dependency without
+# discarding the tmpfs-backed bucket. Readiness must fail while liveness stays
+# healthy, then both storage readiness and object reads must recover.
+docker pause "$minio_name" >/dev/null || fail "could not pause MinIO for the dependency outage test"
+status="$(curl --silent --show-error --max-time 5 --output /dev/null --write-out '%{http_code}' \
+    "$service_url/health/live")" || fail "liveness probe failed while MinIO was unavailable"
+[[ "$status" == 204 ]] || fail "liveness returned HTTP $status during the MinIO outage"
+status="$(curl --silent --show-error --max-time 5 --output /dev/null --write-out '%{http_code}' \
+    "$service_url/health/ready")" || fail "readiness request failed at the transport layer during the MinIO outage"
+[[ "$status" == 503 ]] || fail "readiness returned HTTP $status while MinIO was unavailable"
+docker unpause "$minio_name" >/dev/null || fail "could not resume MinIO after the dependency outage test"
+storage_ready=false
+for _ in $(seq 1 50); do
+    status="$(curl --silent --show-error --max-time 5 --output /dev/null --write-out '%{http_code}' \
+        "$service_url/health/ready")" || status="000"
+    if [[ "$status" == 204 ]]; then
+        storage_ready=true
+        break
+    fi
+    sleep 0.2
+done
+[[ "$storage_ready" == true ]] || fail "storage readiness did not recover after MinIO resumed (HTTP $status)"
+status="$(curl --silent --show-error --output "$tmp_dir/recovered-get.webp" --write-out '%{http_code}' \
+    "$image_route")"
+[[ "$status" == 200 ]] || fail "MinIO-backed GET did not recover after the dependency outage (HTTP $status)"
+cmp -s "$tmp_dir/image.webp" "$tmp_dir/recovered-get.webp" \
+    || fail "MinIO-backed GET returned different data after the dependency outage"
+echo "PASS: MinIO outage marks readiness unavailable, preserves liveness, and recovers storage reads"
 
 # Race service GET snapshots against writes made directly through S3, which
 # bypasses the process-local resource lock and exercises OpenDAL If-Match.

@@ -21,12 +21,6 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-if [[ ! -f "$image_file" ]]; then
-    echo "Test image not found: $image_file" >&2
-    echo "Pass the path to a local PNG/JPEG with: $0 [image-name] /path/to/image" >&2
-    exit 1
-fi
-
 tmp_dir="$(mktemp -d)"
 container_id=""
 storage_volume=""
@@ -44,6 +38,17 @@ cleanup() {
     rm -rf "$tmp_dir"
 }
 trap cleanup EXIT
+
+if [[ ! -f "$image_file" ]]; then
+    if [[ "$image_file" != "$repo_dir/TEST_IMAGE_ORIGINAL.png" ]]; then
+        echo "Test image not found: $image_file" >&2
+        echo "Pass the path to a local PNG/JPEG with: $0 [image-name] /path/to/image" >&2
+        exit 1
+    fi
+    image_file="$tmp_dir/smoke-fixture.png"
+    python3 "$script_dir/create_smoke_fixture.py" "$image_file"
+    echo "Generated a temporary smoke-test image fixture."
+fi
 
 fail() {
     echo "FAIL: $*" >&2
