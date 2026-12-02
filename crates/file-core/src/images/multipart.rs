@@ -15,7 +15,7 @@ pub(crate) enum ReceivedImage {
         staging_id: String,
         source_bytes: usize,
         mime: Option<String>,
-        _cleanup: TransferStagingCleanup,
+        _cleanup: Box<TransferStagingCleanup>,
     },
 }
 
@@ -207,7 +207,7 @@ pub(crate) async fn receive_multipart_image(
             staging_id: staging_id.expect("writer always has a staging id"),
             source_bytes,
             mime,
-            _cleanup: cleanup.take().expect("writer always has a cleanup guard"),
+            _cleanup: Box::new(cleanup.take().expect("writer always has a cleanup guard")),
         })
     } else {
         Ok(ReceivedImage::Buffered(IncomingImage {
@@ -403,7 +403,10 @@ mod tests {
             staging_id: staging_id.clone(),
             source_bytes: source.len(),
             mime: None,
-            _cleanup: TransferStagingCleanup::completed(store.clone(), staging_id.clone()),
+            _cleanup: Box::new(TransferStagingCleanup::completed(
+                store.clone(),
+                staging_id.clone(),
+            )),
         };
         let promoted = received.into_incoming(&store).await.unwrap();
 
