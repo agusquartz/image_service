@@ -803,7 +803,7 @@ assert payload["width"] == 16 and payload["height"] == 16, payload
 assert payload["size_bytes"] <= 102400, payload
 PY
         expect_status 413 "$tmp_dir/unassigned-namespace-input-global-limit" \
-            --request POST --form "image=@$image_file" -H "Authorization: Bearer $api_key" "$base_url/api/images/misc/profile-smoke/2"
+            --request POST --form "image=@$upload_file" -H "Authorization: Bearer $api_key" "$base_url/api/images/misc/profile-smoke/2"
     fi
 
     stop_service
