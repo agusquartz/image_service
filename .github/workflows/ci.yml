@@ -24,7 +24,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install Rust
         run: |
@@ -34,6 +34,11 @@ jobs:
 
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+      - name: Check dependency advisories, licenses, and sources
+        run: |
+          cargo install cargo-deny --version 0.19.0 --locked
+          cargo deny check
 
       - name: Check supported feature builds
         run: |
@@ -58,7 +63,7 @@ jobs:
 
     steps:
       - name: Check out source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Build runtime container
         id: build_runtime
@@ -75,3 +80,45 @@ jobs:
         run: |
           docker pull "$MINIO_IMAGE"
           bash scripts/minio_smoke_test.sh
+
+  supply-chain:
+    name: Container scan and SBOM
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Build runtime image for inspection
+        run: docker build --target runtime --tag image-service:security .
+
+      - name: Scan runtime image for vulnerabilities
+        uses: aquasecurity/trivy-action@b6643a29fecd7f34b3597bc6acb0a98b03d33ff8 # v0.33.1
+        with:
+          scan-type: image
+          image-ref: image-service:security
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Generate runtime image SBOM
+        id: generate_sbom
+        if: always()
+        uses: anchore/sbom-action@f8bdd1d8ac5e901a77a92f111440fdb1b593736b # v0.20.6
+        with:
+          image: image-service:security
+          format: spdx-json
+          output-file: image-service-runtime.spdx.json
+          upload-artifact: false
+
+      - name: Upload runtime image SBOM
+        if: ${{ always() && steps.generate_sbom.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image-service-runtime-sbom
+          path: image-service-runtime.spdx.json
+          if-no-files-found: error
+          retention-days: 30
