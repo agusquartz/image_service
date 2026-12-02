@@ -17,7 +17,7 @@ FROM scratch AS binary
 
 COPY --from=builder /app/target/release/image_service /image_service
 
-FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
 
 ARG BUILD_VERSION=dev
 
