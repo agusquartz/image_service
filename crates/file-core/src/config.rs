@@ -30,7 +30,7 @@ pub const DEFAULT_MAX_SOURCE_BYTES: usize = 15 * 1024 * 1024;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 100 * 1024;
 pub const DEFAULT_MAX_DECODE_DIMENSION: u32 = 12_000;
 pub const DEFAULT_MAX_DECODE_ALLOCATION_BYTES: u64 = 256 * 1024 * 1024;
-const DEFAULT_MAX_CONCURRENCY: usize = 2;
+pub(super) const DEFAULT_MAX_CONCURRENCY: usize = 2;
 
 /// Default freshness lifetime for image responses, in seconds.
 pub const DEFAULT_IMAGE_CACHE_TTL_SECONDS: u64 = 60;
@@ -366,6 +366,70 @@ mod tests {
     }
 
     #[test]
+    fn capacity_sensitive_processing_and_transfer_defaults_are_explicit() {
+        assert_eq!(DEFAULT_MAX_SOURCE_BYTES, 15 * 1024 * 1024);
+        assert_eq!(DEFAULT_MAX_OUTPUT_BYTES, 100 * 1024);
+        assert_eq!(DEFAULT_OUTPUT_WIDTH, 1024);
+        assert_eq!(DEFAULT_OUTPUT_HEIGHT, 1024);
+        assert_eq!(DEFAULT_MAX_DECODE_DIMENSION, 12_000);
+        assert_eq!(DEFAULT_MAX_DECODE_ALLOCATION_BYTES, 256 * 1024 * 1024);
+        assert_eq!(
+            processing::DEFAULT_PROCESSING_MEMORY_BUDGET_BYTES,
+            1_107_296_256
+        );
+        assert_eq!(DEFAULT_MAX_CONCURRENCY, 2);
+        assert_eq!(DEFAULT_MAX_UPLOADS_IN_FLIGHT, 4);
+        assert_eq!(DEFAULT_MAX_DOWNLOADS_IN_FLIGHT, 64);
+        assert_eq!(DEFAULT_DOWNLOAD_STREAM_CHUNK_BYTES, 256 * 1024);
+        assert_eq!(
+            parsing::validate_bounded_usize(
+                "IMAGE_MAX_DOWNLOADS_IN_FLIGHT",
+                DEFAULT_MAX_DOWNLOADS_IN_FLIGHT,
+                1,
+                tokio::sync::Semaphore::MAX_PERMITS,
+            )
+            .unwrap(),
+            64
+        );
+        assert_eq!(
+            parsing::validate_bounded_usize(
+                "IMAGE_DOWNLOAD_STREAM_CHUNK_BYTES",
+                DEFAULT_DOWNLOAD_STREAM_CHUNK_BYTES,
+                1,
+                16 * 1024 * 1024,
+            )
+            .unwrap(),
+            256 * 1024
+        );
+        assert!(
+            parsing::validate_bounded_usize(
+                "IMAGE_DOWNLOAD_STREAM_CHUNK_BYTES",
+                0,
+                1,
+                16 * 1024 * 1024
+            )
+            .is_err()
+        );
+        assert!(
+            parsing::validate_bounded_usize(
+                "IMAGE_DOWNLOAD_STREAM_CHUNK_BYTES",
+                16 * 1024 * 1024 + 1,
+                1,
+                16 * 1024 * 1024
+            )
+            .is_err()
+        );
+
+        let processing_estimate = processing::estimate_processing_memory_bytes(
+            DEFAULT_MAX_DECODE_ALLOCATION_BYTES,
+            DEFAULT_OUTPUT_WIDTH,
+            DEFAULT_OUTPUT_HEIGHT,
+        )
+        .unwrap();
+        assert_eq!(processing_estimate, 553_648_128);
+    }
+
+    #[test]
     fn metrics_auth_defaults_to_required_and_only_requires_key_when_metrics_are_enabled() {
         assert!(parsing::parse_bool_value("IMAGE_METRICS_AUTH", None, true).unwrap());
         assert!(observability::validate_metrics_auth(true, true, None).is_err());
@@ -526,6 +590,39 @@ mod tests {
         assert!(
             processing::validate_processing_profiles(
                 &zero_input_limit,
+                &HashMap::new(),
+                DEFAULT_MAX_DECODE_DIMENSION,
+            )
+            .is_err()
+        );
+
+        let zero_output_limit = HashMap::from([(
+            "tiny".to_string(),
+            ProcessingProfile {
+                max_output_bytes: Some(0),
+                ..ProcessingProfile::default()
+            },
+        )]);
+        assert!(
+            processing::validate_processing_profiles(
+                &zero_output_limit,
+                &HashMap::new(),
+                DEFAULT_MAX_DECODE_DIMENSION,
+            )
+            .is_err()
+        );
+
+        let oversized_dimensions = HashMap::from([(
+            "large".to_string(),
+            ProcessingProfile {
+                output_width: Some(DEFAULT_MAX_DECODE_DIMENSION + 1),
+                output_height: Some(DEFAULT_MAX_DECODE_DIMENSION + 1),
+                ..ProcessingProfile::default()
+            },
+        )]);
+        assert!(
+            processing::validate_processing_profiles(
+                &oversized_dimensions,
                 &HashMap::new(),
                 DEFAULT_MAX_DECODE_DIMENSION,
             )

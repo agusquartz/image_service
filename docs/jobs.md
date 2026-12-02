@@ -137,6 +137,12 @@ lease rules. `GET /api/image-jobs/{job_id}` follows `IMAGE_WRITE_AUTH`
 general job list or public cancellation endpoint. Optional `Idempotency-Key`
 allows safe retries of the same method, target, and content.
 
+Those five attempts are internal processing attempts after the service has
+accepted a job. They are separate from client retries of the HTTP submission;
+clients should follow `Retry-After`, use bounded backoff with jitter, and reuse
+the same `Idempotency-Key` when retrying an asynchronous submission. See the
+[API client retry guidance](api.md#client-retries).
+
 ### Mutation, verification, and maintenance pipeline
 
 This pipeline is implemented when storage usage is enabled. Before a POST,

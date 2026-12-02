@@ -203,7 +203,7 @@ When write authentication is required (the default), include:
 Authorization: Bearer <IMAGE_API_KEY>
 ```
 
-The uploaded image payload is limited by `IMAGE_MAX_INPUT_BYTES` (15 MiB by default). The complete multipart request may include up to 1 MiB of framing overhead beyond that limit. Output is constrained by `IMAGE_MAX_OUTPUT_BYTES` (100 KiB by default) and targets `IMAGE_OUTPUT_WIDTH` × `IMAGE_OUTPUT_HEIGHT` (1024×1024 by default). The service fully decodes and validates every input. A WebP with no orientation transform that already has the exact target dimensions and fits the output byte limit is stored unchanged, without another lossy encode. Otherwise, the service center-crops to the target aspect ratio and only resizes when dimensions do not match; non-WebP inputs are encoded to WebP. Lossy WebP quality is searched from 100 down to 0. If quality 0 at the configured dimensions still exceeds the byte limit, the service reduces dimensions in further steps, preserving the target aspect ratio and always resizing from the same cropped source pixels.
+The uploaded image payload is limited by `IMAGE_MAX_INPUT_BYTES` (15 MiB by default). The complete multipart request may include up to 1 MiB of framing overhead beyond that limit. Output is constrained by `IMAGE_MAX_OUTPUT_BYTES` (100 KiB by default) and maximum dimensions `IMAGE_OUTPUT_WIDTH` × `IMAGE_OUTPUT_HEIGHT` (1024×1024 by default). These dimensions are independent upper bounds, not an exact canvas: for example, 1024×576 fits the defaults and is kept at 1024×576. The service fully decodes and validates every input. A static WebP with no orientation transform that is within both dimension bounds and the byte limit is stored unchanged, without another lossy encode. If either bound is exceeded, the service center-crops to the configured aspect ratio and resizes down only if still necessary to fit; it never enlarges. Non-WebP inputs are encoded to WebP. Lossy WebP quality is searched from 100 down to 0. If quality 0 at the bounded dimensions still exceeds the byte limit, the service reduces dimensions further while preserving the cropped aspect ratio and resizing from the decoded pixels.
 
 The source byte limit is counted from received multipart chunks, including when the request has no `Content-Length`; the selected namespace/profile limit is enforced as the chunks arrive. `Content-Length` and the part's `Content-Type` are optional hints. The service detects the format from the incoming bytes as they arrive; if a MIME type is supplied, it must match the detected format. The full image is then decoded and validated before processing. Missing or incorrect hints do not bypass the actual byte limit or format checks. Synchronous `POST` and `PUT` uploads retain at most `IMAGE_UPLOAD_MEMORY_THRESHOLD_BYTES` of received source in their own buffer (8 MiB by default); after crossing it, bytes are written to private backend staging until the multipart body is complete. Staged sources are read back for processing only after reserving memory for their full observed size. The threshold does not change the absolute input limit or the synchronous response contract.
 
@@ -327,7 +327,7 @@ If the ETag still matches, the server returns `206 Partial Content` with `Conten
 
 The service validates the route parameters, reads the multipart image, verifies the source format, processes the image, and stores the resulting WebP in the requested slot.
 Upload admission reserves an upload slot and the configured receive-memory threshold before reading multipart data. A staged image extends that reservation to cover its complete source before it is loaded for decoding; if the additional budget is unavailable, the request returns `503 Service Unavailable` with `Retry-After: 1` and the temporary source is removed. When upload slots or the initial memory budget are unavailable, `POST` and `PUT` also return `503 Service Unavailable` with `Retry-After: 1`; the JSON error is `Upload processing capacity is temporarily busy; retry later.` This indicates temporary server capacity pressure, not that the image exceeded `IMAGE_MAX_INPUT_BYTES`; an image over that configured input limit returns `413 Payload Too Large`. A multipart read that exceeds `IMAGE_UPLOAD_READ_TIMEOUT_SECONDS` returns `408 Request Timeout`.
-Processing uses the optional profile assigned to the namespace. Profiles can override the input byte limit, output byte limit, and target dimensions; fields they omit inherit the existing global environment settings. Unassigned namespaces keep the current global behavior.
+Processing uses the optional profile assigned to the namespace. Profiles can override the input byte limit, output byte limit, and maximum output dimensions; fields they omit inherit the existing global environment settings. Unassigned namespaces keep the current global behavior.
 
 A successful response looks like:
 
@@ -344,6 +344,82 @@ A successful response looks like:
 If `IMAGE_PUBLIC_BASE_URL` is configured, `url` is absolute.
 
 Repeated `POST` requests do not replace an image; use `PUT` to replace it.
+
+### Choosing synchronous or asynchronous uploads
+
+Choose the synchronous `/api/images/...` routes when the calling operation
+needs the optimized image result immediately. A successful `POST` or `PUT`
+returns after validation, image processing, and storage finish, so the client
+can immediately use the returned image URL or request the image. This fits a
+small interactive upload where the user can wait for completion and the caller
+needs a definite success or error in the same request.
+
+Choose `/api/image-jobs/...` when the surrounding software should accept work
+without holding its own request open for image processing. This fits bulk ERP
+imports, background synchronization, user interfaces that can show a pending
+state, or application servers with short HTTP/proxy timeouts. The upload body
+still has to reach Image Service before it returns `202 Accepted`; image decode,
+optimization, and publication happen afterward. Async processing therefore
+does not make a slow client upload resumable. Use the optional Tus
+`/api/image-uploads/...` API when the transfer itself must resume after a
+connection interruption.
+
+A typical consumer can handle the two flows like this:
+
+1. For synchronous upload, send `POST` for a new slot or `PUT` for replacement;
+   after success, store/use the returned URL. A browser may preview its local
+   file while the request is in progress, then switch to the optimized URL.
+2. For asynchronous upload, send the same multipart `image` field to
+   `/api/image-jobs/...`, save the returned `job_id` and `status_url`, and show
+   the operation as pending. The browser can preview its local file while
+   waiting; the service URL is ready only after the job status is `succeeded`.
+3. Poll the returned status URL using its `Retry-After` guidance with a small
+   client-side jitter. On `succeeded`, consume the result URL and output size;
+   on `failed`, report the failure and let the application decide whether to
+   offer a retry. Do not create another logical upload just because the job is
+   still `queued` or `processing`.
+
+For an ERP or other backend, persist the operation state and a stable
+`Idempotency-Key` in the caller's own job/outbox record before retrying an
+ambiguous network failure. Retry the same method, destination, body, and key;
+after receiving `202`, poll the job rather than resubmitting it. Apply bounded
+retries with jitter for temporary `429`/`503` responses, and treat validation
+and authorization errors as permanent until the request or credentials are
+corrected. A `202` means accepted for processing, not that the resource can
+already be fetched.
+
+#### ERP product form example
+
+Async upload works well when the ERP can save a product while its image is
+pending. The following `image_state` values are application-side examples;
+they are not fields returned or managed automatically by Image Service.
+
+1. The user selects an image. The browser displays a local preview immediately
+   and sends the product form and file to the ERP backend.
+2. The ERP saves the product. For a new image, it records `image_state=pending`.
+   For an edit that already has an image, it keeps the current image URL marked
+   ready while recording that a replacement is pending.
+3. The ERP backend sends the file to Image Service using `POST
+   /api/image-jobs/{namespace}/{resource_id}/{slot}` for a new slot, or `PUT` to
+   that route to create or replace a slot. It keeps the Image Service API key
+   on the backend; do not expose that key in browser code. The ERP stores the
+   returned `job_id`, `status_url`, and its stable `Idempotency-Key` alongside
+   the pending operation.
+4. The browser can leave the form or show “image processing” while the ERP
+   backend checks `GET /api/image-jobs/{job_id}` at the suggested interval.
+   The browser may keep showing its local preview during this time.
+5. On `succeeded`, the ERP stores the result URL and output size and marks the
+   image ready. On `failed`, it marks the pending upload failed and offers a
+   retry. For replacement, the old URL remains usable until the new job
+   succeeds, so the ERP should keep that URL if the replacement fails.
+
+This flow lets the user save product details without waiting for image
+optimization, while the ERP remains the source of truth for whether its own
+product record is ready. If product creation must fail whenever its image
+cannot be processed, use the synchronous route or keep the product in an
+application-side pending state until the job succeeds. Async processing does
+not make the browser-to-ERP or ERP-to-service file transfer resumable; use the
+Tus API when the upload transfer itself needs resume support.
 
 ### Asynchronous image processing
 
@@ -398,6 +474,29 @@ the existing job; reusing it for a different request returns `409 Conflict`.
 Queue capacity is bounded by `IMAGE_ASYNC_MAX_JOBS` and
 `IMAGE_ASYNC_MAX_STAGED_BYTES`. Staged objects and SQLite job records must live
 on persistent storage if accepted work must survive container restarts.
+
+#### Client retries
+
+For `429 Too Many Requests` and retryable `503 Service Unavailable` responses,
+clients should use `Retry-After` as the minimum wait before trying again. The
+service currently returns `Retry-After: 1` for `503` responses and a
+rate-limit-specific value for `429`. Add randomized positive jitter so many
+clients do not retry together. If the response has no `Retry-After`, use a
+bounded exponential backoff with jitter. Set a maximum retry count and an
+overall deadline appropriate for the calling application; exact delays and
+attempt counts are client policy, not API guarantees.
+
+A connection reset or timeout has an unknown outcome: the server may have
+accepted the upload even though the client did not receive its response. For
+`/api/image-jobs`, retry the identical method, destination, and body with the
+same `Idempotency-Key` on every attempt. Admission limits can also return
+`503` while a duplicate is being staged, before the service checks that key,
+so the replay itself may need another bounded retry. Once a request returns
+`202 Accepted`, poll its `status_url` instead of submitting a new logical job.
+These idempotency guarantees apply to the asynchronous image-job endpoints;
+the synchronous `/api/images` endpoints do not document this key as a
+deduplication mechanism. Do not retry permanent validation or authorization
+errors as if they were capacity responses.
 
 ---
 

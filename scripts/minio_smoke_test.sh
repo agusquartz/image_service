@@ -17,6 +17,7 @@ tmp_dir="$(mktemp -d)"
 fail() {
     echo "FAIL: $*" >&2
     docker logs "$service_name" >&2 2>/dev/null || true
+    docker logs "$minio_name" >&2 2>/dev/null || true
     exit 1
 }
 
@@ -75,10 +76,31 @@ done
 curl --fail --silent "$minio_url/minio/health/live" >/dev/null || fail "MinIO did not become healthy"
 
 # Create a bucket with S3 Signature V4, without installing another client.
-curl --fail --silent --show-error \
-    --aws-sigv4 "aws:amz:us-east-1:s3" \
-    --user "$access_key:$secret_key" \
-    --request PUT "$minio_url/$bucket" >/dev/null
+# Docker Desktop's host port forward can briefly reset the first request after
+# MinIO reports healthy. Bucket creation is idempotent, so retry transport-only
+# failures; report HTTP/authentication errors immediately.
+bucket_created=false
+for attempt in $(seq 1 5); do
+    bucket_curl_status=0
+    if bucket_http_status="$(curl --fail --silent --show-error \
+        --output "$tmp_dir/bucket-create-response" --write-out '%{http_code}' \
+        --aws-sigv4 "aws:amz:us-east-1:s3" \
+        --user "$access_key:$secret_key" \
+        --request PUT "$minio_url/$bucket" 2>"$tmp_dir/bucket-create-error")"; then
+        bucket_curl_status=0
+    else
+        bucket_curl_status=$?
+    fi
+    if [[ "$bucket_curl_status" == 0 && "$bucket_http_status" == 200 ]]; then
+        bucket_created=true
+        break
+    fi
+    if [[ "$bucket_http_status" != 000 || "$bucket_curl_status" == 22 ]]; then
+        fail "MinIO bucket creation returned HTTP $bucket_http_status: $(cat "$tmp_dir/bucket-create-response" 2>/dev/null || true) $(cat "$tmp_dir/bucket-create-error" 2>/dev/null || true)"
+    fi
+    sleep 0.2
+done
+[[ "$bucket_created" == true ]] || fail "MinIO bucket creation failed after transient transport retries: $(cat "$tmp_dir/bucket-create-error" 2>/dev/null || true)"
 
 docker run --detach --rm \
     --name "$service_name" \
