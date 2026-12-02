@@ -35,6 +35,16 @@ pub(crate) async fn fetch_image(
 ) -> Result<Response, ApiError> {
     require_auth(&headers, state.read_auth, state.api_key.as_deref())?;
 
+    let _view_guard = if state.storage_catalog.is_some() {
+        Some(
+            state
+                .async_resource_lock(&namespace, &resource_id)
+                .lock()
+                .await,
+        )
+    } else {
+        None
+    };
     let key = ImageKey::new(namespace, resource_id, slot)?;
 
     // A matching storage validator can answer conditional requests without
@@ -47,13 +57,22 @@ pub(crate) async fn fetch_image(
         if is_not_modified(&headers, etag.as_deref(), metadata.last_modified)
             && service::is_current_snapshot(&state, &key, &metadata).await?
         {
-            return image_response(
+            let response = image_response(
                 &state,
                 Body::empty(),
                 StatusCode::NOT_MODIFIED,
                 etag.as_deref(),
                 metadata.last_modified,
-            );
+            )?;
+            if let Some(catalog) = &state.storage_catalog {
+                catalog.record_view(
+                    &key.namespace,
+                    &key.resource_id,
+                    key.slot,
+                    crate::storage_usage::ViewKind::NotModified,
+                );
+            }
+            return Ok(response);
         }
     }
 
@@ -61,13 +80,22 @@ pub(crate) async fn fetch_image(
     let etag = metadata.etag.clone().map(service::normalize_etag);
     let length = metadata.content_length;
     if is_not_modified(&headers, etag.as_deref(), metadata.last_modified) {
-        return image_response(
+        let response = image_response(
             &state,
             Body::empty(),
             StatusCode::NOT_MODIFIED,
             etag.as_deref(),
             metadata.last_modified,
-        );
+        )?;
+        if let Some(catalog) = &state.storage_catalog {
+            catalog.record_view(
+                &key.namespace,
+                &key.resource_id,
+                key.slot,
+                crate::storage_usage::ViewKind::NotModified,
+            );
+        }
+        return Ok(response);
     }
 
     let range = headers
@@ -147,6 +175,18 @@ pub(crate) async fn fetch_image(
             header::CONTENT_RANGE,
             HeaderValue::from_str(&content_range)
                 .map_err(|error| ApiError::Internal(error.to_string()))?,
+        );
+    }
+    if let Some(catalog) = &state.storage_catalog {
+        catalog.record_view(
+            &key.namespace,
+            &key.resource_id,
+            key.slot,
+            if status == StatusCode::PARTIAL_CONTENT {
+                crate::storage_usage::ViewKind::Range
+            } else {
+                crate::storage_usage::ViewKind::Full
+            },
         );
     }
     Ok(response)

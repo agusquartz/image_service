@@ -40,6 +40,8 @@ pub fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let ready_flag = lifecycle.ready_flag();
     let bind_address = config.bind_address.clone();
     let shutdown_timeout = Duration::from_secs(config.shutdown_timeout_seconds);
+    #[cfg(feature = "images")]
+    let storage_catalog = state.storage_catalog.clone();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -66,6 +68,12 @@ pub fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         tracing::info!(address = %bind_address, "image service listening");
         tracing::info!(backend = %config.storage.scheme, "image storage configured");
         let result = server::serve(listener, app, lifecycle, shutdown_timeout).await;
+        #[cfg(feature = "images")]
+        if let Some(catalog) = storage_catalog
+            && let Err(error) = catalog.shutdown_view_counter().await
+        {
+            tracing::error!(error=%error, "could not flush image view counts during shutdown");
+        }
         job_runtime.shutdown(shutdown_timeout).await;
         result
     });

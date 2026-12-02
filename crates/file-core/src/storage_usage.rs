@@ -26,9 +26,13 @@ use sha2::Digest;
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::{mpsc, oneshot};
 
 const INVENTORY_JOB_KIND: &str = "storage.inventory.reconcile";
 const INVENTORY_JOB_QUEUE: &str = "storage.inventory";
@@ -42,10 +46,54 @@ const VERIFY_JOB_KIND: &str = "storage.verify.object";
 const VERIFY_JOB_QUEUE: &str = "storage.verify";
 const MAINTENANCE_JOB_KIND: &str = "storage.maintenance.image";
 const MAINTENANCE_JOB_QUEUE: &str = "storage.maintenance";
+const VIEW_QUEUE_CAPACITY: usize = 4096;
+const VIEW_FLUSH_BATCH_SIZE: usize = 256;
+const VIEW_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const IMAGE_PROCESSOR_ID: &str = "image";
 
 #[derive(Clone)]
 pub(crate) struct StorageCatalog {
     connection: Arc<Mutex<Connection>>,
+    view_events: mpsc::Sender<ViewEvent>,
+    view_receiver: Arc<Mutex<Option<mpsc::Receiver<ViewEvent>>>>,
+    dropped_view_events: Arc<AtomicU64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ViewKind {
+    Full,
+    Range,
+    NotModified,
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct ViewKey {
+    processor: String,
+    namespace: String,
+    resource_id: String,
+    slot: Option<u8>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ViewDelta {
+    full_gets: u64,
+    range_gets: u64,
+    not_modified_gets: u64,
+}
+
+enum ViewEvent {
+    Read {
+        key: ViewKey,
+        kind: ViewKind,
+    },
+    Reset {
+        processor: String,
+        namespace: String,
+        resource_id: String,
+        slot: Option<u8>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Shutdown(oneshot::Sender<Result<(), String>>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +218,19 @@ pub(crate) async fn complete_http_mutation(
         )
         .await;
         return Err(ApiError::Internal(error));
+    }
+    if object.is_none()
+        && let Err(error) = catalog
+            .reset_view_counts(namespace, resource_id, slot)
+            .await
+    {
+        tracing::warn!(
+            namespace,
+            resource_id,
+            slot,
+            error = %error,
+            "could not reset deleted image view counts"
+        );
     }
     if let Some(object) = object {
         let write_is_current = write_metadata.is_some_and(|written| {
@@ -302,6 +363,14 @@ pub(crate) struct UsageFilter {
     pub slot: Option<u8>,
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct ViewFilter {
+    pub processor: Option<String>,
+    pub namespace: Option<String>,
+    pub resource_id: Option<String>,
+    pub slot: Option<u8>,
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct UsageResponse {
     scope: UsageScope,
@@ -312,6 +381,27 @@ pub(crate) struct UsageResponse {
     scan_status: String,
     scan_age_seconds: Option<u64>,
     stale: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ViewCountsResponse {
+    scope: ViewScope,
+    full_gets: u64,
+    range_gets: u64,
+    not_modified_gets: u64,
+    total_get_requests: u64,
+    last_updated_at_ms: Option<i64>,
+    dropped_events_since_startup: u64,
+    counts_are_approximate: bool,
+    flush_interval_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct ViewScope {
+    processor: Option<String>,
+    namespace: Option<String>,
+    resource_id: Option<String>,
+    slot: Option<u8>,
 }
 
 #[derive(Debug, Serialize)]
@@ -512,15 +602,115 @@ impl StorageCatalog {
                     last_scan_completed_ms INTEGER,
                     last_error TEXT
                 );
+                CREATE TABLE IF NOT EXISTS storage_view_counts (
+                    processor TEXT NOT NULL DEFAULT 'image',
+                    namespace TEXT NOT NULL,
+                    resource_id TEXT NOT NULL,
+                    slot INTEGER NOT NULL DEFAULT 0,
+                    full_gets INTEGER NOT NULL DEFAULT 0,
+                    range_gets INTEGER NOT NULL DEFAULT 0,
+                    not_modified_gets INTEGER NOT NULL DEFAULT 0,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY(processor, namespace, resource_id, slot)
+                );
                 INSERT OR IGNORE INTO storage_catalog_state(id, scan_status)
                     VALUES (1, 'never');
                 UPDATE storage_catalog_state SET last_completed_scan_id='live-incremental'
                     WHERE id=1 AND last_completed_scan_id IS NULL;",
             )
             .map_err(|error| error.to_string())?;
+        ensure_view_counts_schema(&connection)?;
+        let (view_events, view_receiver) = mpsc::channel(VIEW_QUEUE_CAPACITY);
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
+            view_events,
+            view_receiver: Arc::new(Mutex::new(Some(view_receiver))),
+            dropped_view_events: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    pub(crate) fn start_view_counter_worker(&self) -> Result<(), String> {
+        let receiver = self
+            .view_receiver
+            .lock()
+            .map_err(|_| "view counter receiver lock poisoned".to_string())?
+            .take();
+        if let Some(receiver) = receiver {
+            tokio::spawn(view_counter_worker(self.connection.clone(), receiver));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_view(&self, namespace: &str, resource_id: &str, slot: u8, kind: ViewKind) {
+        self.record_processor_view(IMAGE_PROCESSOR_ID, namespace, resource_id, Some(slot), kind);
+    }
+
+    /// Enqueue a successful GET response count for any processor producer.
+    pub(crate) fn record_processor_view(
+        &self,
+        processor: &str,
+        namespace: &str,
+        resource_id: &str,
+        slot: Option<u8>,
+        kind: ViewKind,
+    ) {
+        let event = ViewEvent::Read {
+            key: ViewKey {
+                processor: processor.to_owned(),
+                namespace: namespace.to_owned(),
+                resource_id: resource_id.to_owned(),
+                slot,
+            },
+            kind,
+        };
+        if self.view_events.try_send(event).is_err() {
+            self.dropped_view_events.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    async fn reset_view_counts(
+        &self,
+        namespace: &str,
+        resource_id: &str,
+        slot: Option<u8>,
+    ) -> Result<(), String> {
+        self.reset_processor_view_counts(IMAGE_PROCESSOR_ID, namespace, resource_id, slot)
+            .await
+    }
+
+    /// Reset one processor's counters after a successful deletion.
+    pub(crate) async fn reset_processor_view_counts(
+        &self,
+        processor: &str,
+        namespace: &str,
+        resource_id: &str,
+        slot: Option<u8>,
+    ) -> Result<(), String> {
+        let (reply, response) = oneshot::channel();
+        self.view_events
+            .send(ViewEvent::Reset {
+                processor: processor.to_owned(),
+                namespace: namespace.to_owned(),
+                resource_id: resource_id.to_owned(),
+                slot,
+                reply,
+            })
+            .await
+            .map_err(|_| "view counter worker is not running".to_string())?;
+        response
+            .await
+            .map_err(|_| "view counter worker stopped before resetting counts".to_string())?
+    }
+
+    pub(crate) async fn shutdown_view_counter(&self) -> Result<(), String> {
+        let (reply, response) = oneshot::channel();
+        self.view_events
+            .send(ViewEvent::Shutdown(reply))
+            .await
+            .map_err(|_| "view counter worker is not running".to_string())?;
+        response
+            .await
+            .map_err(|_| "view counter worker stopped before flushing counts".to_string())?
     }
 
     pub(crate) async fn journal_mutation(
@@ -672,6 +862,10 @@ impl StorageCatalog {
                 "UPDATE storage_catalog_state SET scan_status='complete', last_completed_scan_id=?2, last_scan_completed_ms=?1, last_error=NULL WHERE id=1 AND last_scan_id=?2",
                 params![now_ms(), scan_id],
             )?;
+            transaction.execute(
+                "DELETE FROM storage_view_counts WHERE processor='image' AND NOT EXISTS (SELECT 1 FROM storage_objects WHERE scan_id=?1 AND storage_objects.namespace=storage_view_counts.namespace AND storage_objects.resource_id=storage_view_counts.resource_id AND storage_objects.slot=storage_view_counts.slot)",
+                [&scan_id],
+            )?;
             transaction.commit()?;
             Ok(())
         }).await
@@ -732,6 +926,44 @@ impl StorageCatalog {
             stale,
         })
         }).await
+    }
+
+    async fn view_counts(
+        &self,
+        filter: ViewFilter,
+        dropped_events_since_startup: u64,
+    ) -> Result<ViewCountsResponse, String> {
+        let connection = self.connection.clone();
+        run_db(connection, move |connection| {
+            let (full_gets, range_gets, not_modified_gets, updated_at_ms):
+                (i64, i64, i64, Option<i64>) = connection.query_row(
+                "SELECT COALESCE(SUM(full_gets),0), COALESCE(SUM(range_gets),0), COALESCE(SUM(not_modified_gets),0), MAX(updated_at_ms) FROM storage_view_counts WHERE (?1 IS NULL OR processor=?1) AND (?2 IS NULL OR namespace=?2) AND (?3 IS NULL OR resource_id=?3) AND (?4 IS NULL OR slot=?4)",
+                params![filter.processor, filter.namespace, filter.resource_id, filter.slot],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+            let full_gets = full_gets.max(0) as u64;
+            let range_gets = range_gets.max(0) as u64;
+            let not_modified_gets = not_modified_gets.max(0) as u64;
+            Ok(ViewCountsResponse {
+                scope: ViewScope {
+                    processor: filter.processor,
+                    namespace: filter.namespace,
+                    resource_id: filter.resource_id,
+                    slot: filter.slot,
+                },
+                full_gets,
+                range_gets,
+                not_modified_gets,
+                total_get_requests: full_gets
+                    .saturating_add(range_gets)
+                    .saturating_add(not_modified_gets),
+                last_updated_at_ms: updated_at_ms,
+                dropped_events_since_startup,
+                counts_are_approximate: true,
+                flush_interval_ms: VIEW_FLUSH_INTERVAL.as_millis() as u64,
+            })
+        })
+        .await
     }
 
     async fn create_audit(
@@ -970,6 +1202,68 @@ pub(crate) async fn get_usage(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     require_usage_auth(&headers, &state)?;
+    validate_usage_filter(&filter)?;
+    let catalog = state
+        .storage_catalog
+        .as_ref()
+        .ok_or_else(|| ApiError::NotFound("Storage usage reporting is disabled".to_string()))?;
+    let usage = catalog
+        .usage(filter, state.storage_inventory_interval_seconds)
+        .await
+        .map_err(ApiError::Internal)?;
+    let mut response = Json(usage).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
+pub(crate) async fn get_view_counts(
+    State(state): State<AppState>,
+    Query(filter): Query<ViewFilter>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    require_usage_auth(&headers, &state)?;
+    validate_usage_filter(&UsageFilter {
+        namespace: filter.namespace.clone(),
+        resource_id: filter.resource_id.clone(),
+        slot: filter.slot,
+    })?;
+    if let Some(processor) = &filter.processor {
+        validate_processor_id(processor)?;
+    }
+    let catalog = state
+        .storage_catalog
+        .as_ref()
+        .ok_or_else(|| ApiError::NotFound("Storage usage reporting is disabled".to_string()))?;
+    let counts = catalog
+        .view_counts(filter, catalog.dropped_view_events.load(Ordering::Relaxed))
+        .await
+        .map_err(ApiError::Internal)?;
+    let mut response = Json(counts).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
+fn validate_processor_id(processor: &str) -> Result<(), ApiError> {
+    if processor.is_empty()
+        || processor.len() > 64
+        || !processor
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err(ApiError::BadRequest(
+            "processor must be a lowercase identifier containing only letters, digits, or hyphens (up to 64 characters)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_usage_filter(filter: &UsageFilter) -> Result<(), ApiError> {
     if let Some(namespace) = &filter.namespace {
         validate_namespace(namespace)?;
     }
@@ -989,20 +1283,7 @@ pub(crate) async fn get_usage(
     if let Some(slot) = filter.slot {
         crate::images::validation::validate_slot(slot)?;
     }
-    let catalog = state
-        .storage_catalog
-        .as_ref()
-        .ok_or_else(|| ApiError::NotFound("Storage usage reporting is disabled".to_string()))?;
-    let usage = catalog
-        .usage(filter, state.storage_inventory_interval_seconds)
-        .await
-        .map_err(ApiError::Internal)?;
-    let mut response = Json(usage).into_response();
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("no-store"),
-    );
-    Ok(response)
+    Ok(())
 }
 
 pub(crate) async fn request_reconciliation(
@@ -1231,6 +1512,7 @@ pub(crate) async fn register_jobs(state: &AppState) -> Result<(), String> {
         .storage_catalog
         .clone()
         .ok_or_else(|| "storage catalog is disabled".to_string())?;
+    catalog.start_view_counter_worker()?;
     register_inventory_handler(
         scheduler,
         catalog.clone(),
@@ -2038,6 +2320,198 @@ where
     .map_err(|error| format!("catalog database task failed: {error}"))?
 }
 
+async fn view_counter_worker(
+    connection: Arc<Mutex<Connection>>,
+    mut events: mpsc::Receiver<ViewEvent>,
+) {
+    let mut interval = tokio::time::interval(VIEW_FLUSH_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pending = HashMap::<ViewKey, ViewDelta>::new();
+    let mut pending_events = 0usize;
+
+    loop {
+        tokio::select! {
+            event = events.recv() => {
+                let Some(event) = event else {
+                    if let Err(error) = flush_view_deltas(&connection, &mut pending).await {
+                        tracing::error!(error=%error, "could not flush image view counts during worker shutdown");
+                    }
+                    break;
+                };
+                match event {
+                    ViewEvent::Read { key, kind } => {
+                        let delta = pending.entry(key).or_default();
+                        match kind {
+                            ViewKind::Full => delta.full_gets = delta.full_gets.saturating_add(1),
+                            ViewKind::Range => delta.range_gets = delta.range_gets.saturating_add(1),
+                            ViewKind::NotModified => delta.not_modified_gets = delta.not_modified_gets.saturating_add(1),
+                        }
+                        pending_events = pending_events.saturating_add(1);
+                        if pending_events >= VIEW_FLUSH_BATCH_SIZE {
+                            if let Err(error) = flush_view_deltas(&connection, &mut pending).await {
+                                tracing::warn!(error=%error, "could not flush batched image view counts; will retry");
+                            } else {
+                                pending_events = 0;
+                            }
+                        }
+                    }
+                    ViewEvent::Reset { processor, namespace, resource_id, slot, reply } => {
+                        pending.retain(|key, _| {
+                            key.processor != processor
+                                || key.namespace != namespace
+                                || key.resource_id != resource_id
+                                || slot.is_some_and(|slot| key.slot != Some(slot))
+                        });
+                        pending_events = count_pending_view_events(&pending);
+                        let flush_result = flush_view_deltas(&connection, &mut pending).await;
+                        if flush_result.is_ok() {
+                            pending_events = 0;
+                        }
+                        let delete_result = reset_view_rows(
+                            connection.clone(), processor, namespace, resource_id, slot,
+                        ).await;
+                        let result = flush_result.and(delete_result);
+                        let _ = reply.send(result);
+                    }
+                    ViewEvent::Shutdown(reply) => {
+                        let result = flush_view_deltas(&connection, &mut pending).await;
+                        let _ = reply.send(result);
+                        break;
+                    }
+                }
+            }
+            _ = interval.tick() => {
+                if let Err(error) = flush_view_deltas(&connection, &mut pending).await {
+                    tracing::warn!(error=%error, "could not flush image view counts; will retry");
+                } else {
+                    pending_events = 0;
+                }
+            }
+        }
+    }
+}
+
+fn count_pending_view_events(pending: &HashMap<ViewKey, ViewDelta>) -> usize {
+    pending.values().fold(0usize, |total, delta| {
+        total.saturating_add(
+            delta
+                .full_gets
+                .saturating_add(delta.range_gets)
+                .saturating_add(delta.not_modified_gets)
+                .min(usize::MAX as u64) as usize,
+        )
+    })
+}
+
+fn ensure_view_counts_schema(connection: &Connection) -> Result<(), String> {
+    let has_processor_column = {
+        let mut statement = connection
+            .prepare("PRAGMA table_info(storage_view_counts)")
+            .map_err(|error| error.to_string())?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|error| error.to_string())?;
+        let mut found = false;
+        for column in columns {
+            if column.map_err(|error| error.to_string())? == "processor" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+
+    if !has_processor_column {
+        connection
+            .execute_batch(
+                "ALTER TABLE storage_view_counts RENAME TO storage_view_counts_legacy;
+                CREATE TABLE storage_view_counts (
+                    processor TEXT NOT NULL DEFAULT 'image',
+                    namespace TEXT NOT NULL,
+                    resource_id TEXT NOT NULL,
+                    slot INTEGER NOT NULL DEFAULT 0,
+                    full_gets INTEGER NOT NULL DEFAULT 0,
+                    range_gets INTEGER NOT NULL DEFAULT 0,
+                    not_modified_gets INTEGER NOT NULL DEFAULT 0,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY(processor, namespace, resource_id, slot)
+                );
+                INSERT INTO storage_view_counts(
+                    processor, namespace, resource_id, slot, full_gets,
+                    range_gets, not_modified_gets, updated_at_ms
+                ) SELECT 'image', namespace, resource_id, slot, full_gets,
+                    range_gets, not_modified_gets, updated_at_ms
+                    FROM storage_view_counts_legacy;
+                DROP TABLE storage_view_counts_legacy;",
+            )
+            .map_err(|error| error.to_string())?;
+    }
+
+    connection
+        .execute_batch(
+            "CREATE INDEX IF NOT EXISTS storage_view_counts_by_resource
+                ON storage_view_counts(processor, namespace, resource_id, slot);",
+        )
+        .map_err(|error| error.to_string())
+}
+
+async fn flush_view_deltas(
+    connection: &Arc<Mutex<Connection>>,
+    pending: &mut HashMap<ViewKey, ViewDelta>,
+) -> Result<(), String> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let batch = pending.clone();
+    run_db(connection.clone(), move |connection| {
+        let transaction = connection.unchecked_transaction()?;
+        for (key, delta) in batch {
+            transaction.execute(
+                "INSERT INTO storage_view_counts(processor,namespace,resource_id,slot,full_gets,range_gets,not_modified_gets,updated_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(processor,namespace,resource_id,slot) DO UPDATE SET full_gets=storage_view_counts.full_gets+excluded.full_gets,range_gets=storage_view_counts.range_gets+excluded.range_gets,not_modified_gets=storage_view_counts.not_modified_gets+excluded.not_modified_gets,updated_at_ms=excluded.updated_at_ms",
+                params![
+                    key.processor,
+                    key.namespace,
+                    key.resource_id,
+                    key.slot.unwrap_or(0),
+                    delta.full_gets.min(i64::MAX as u64) as i64,
+                    delta.range_gets.min(i64::MAX as u64) as i64,
+                    delta.not_modified_gets.min(i64::MAX as u64) as i64,
+                    now_ms(),
+                ],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    })
+    .await?;
+    pending.clear();
+    Ok(())
+}
+
+async fn reset_view_rows(
+    connection: Arc<Mutex<Connection>>,
+    processor: String,
+    namespace: String,
+    resource_id: String,
+    slot: Option<u8>,
+) -> Result<(), String> {
+    run_db(connection, move |connection| {
+        if let Some(slot) = slot {
+            connection.execute(
+                "DELETE FROM storage_view_counts WHERE processor=?1 AND namespace=?2 AND resource_id=?3 AND slot=?4",
+                params![processor, namespace, resource_id, slot],
+            )?;
+        } else {
+            connection.execute(
+                "DELETE FROM storage_view_counts WHERE processor=?1 AND namespace=?2 AND resource_id=?3",
+                params![processor, namespace, resource_id],
+            )?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2077,6 +2551,267 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn view_counts_batch_full_range_and_conditional_gets_and_delete_resets_scope() {
+        let (_directory, catalog) = test_catalog();
+        catalog.start_view_counter_worker().unwrap();
+
+        catalog.record_view("products", "845", 1, ViewKind::Full);
+        catalog.record_view("products", "845", 1, ViewKind::Full);
+        catalog.record_view("products", "845", 1, ViewKind::Range);
+        catalog.record_view("products", "845", 1, ViewKind::NotModified);
+        catalog.record_view("products", "845", 2, ViewKind::Full);
+
+        catalog
+            .reset_view_counts("products", "845", Some(1))
+            .await
+            .unwrap();
+        catalog.record_view("products", "845", 1, ViewKind::Full);
+        catalog.shutdown_view_counter().await.unwrap();
+
+        let slot_one = catalog
+            .view_counts(
+                ViewFilter {
+                    processor: Some(IMAGE_PROCESSOR_ID.to_owned()),
+                    namespace: Some("products".into()),
+                    resource_id: Some("845".into()),
+                    slot: Some(1),
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(slot_one.full_gets, 1);
+        assert_eq!(slot_one.range_gets, 0);
+        assert_eq!(slot_one.not_modified_gets, 0);
+        assert_eq!(slot_one.total_get_requests, 1);
+
+        let resource = catalog
+            .view_counts(
+                ViewFilter {
+                    processor: Some(IMAGE_PROCESSOR_ID.to_owned()),
+                    namespace: Some("products".into()),
+                    resource_id: Some("845".into()),
+                    slot: None,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resource.full_gets, 2);
+        assert_eq!(resource.total_get_requests, 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_view_events_are_coalesced_without_losing_counts() {
+        let (_directory, catalog) = test_catalog();
+        catalog.start_view_counter_worker().unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..32 {
+            let catalog = catalog.clone();
+            tasks.push(tokio::spawn(async move {
+                for _ in 0..50 {
+                    catalog.record_view("products", "concurrent", 1, ViewKind::Full);
+                    catalog.record_view("products", "concurrent", 1, ViewKind::Range);
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        catalog.shutdown_view_counter().await.unwrap();
+
+        let counts = catalog
+            .view_counts(
+                ViewFilter {
+                    processor: Some(IMAGE_PROCESSOR_ID.to_owned()),
+                    namespace: Some("products".into()),
+                    resource_id: Some("concurrent".into()),
+                    slot: Some(1),
+                },
+                catalog.dropped_view_events.load(Ordering::Relaxed),
+            )
+            .await
+            .unwrap();
+        assert_eq!(counts.full_gets, 1_600);
+        assert_eq!(counts.range_gets, 1_600);
+        assert_eq!(counts.dropped_events_since_startup, 0);
+    }
+
+    #[tokio::test]
+    async fn view_counts_survive_catalog_reopen() {
+        let directory = tempfile::tempdir().expect("temporary catalog directory");
+        let path = directory.path().join("catalog.sqlite3");
+        let catalog = StorageCatalog::open(&path).expect("catalog should open");
+        catalog.start_view_counter_worker().unwrap();
+        catalog.record_view("products", "durable", 1, ViewKind::Full);
+        catalog.record_view("products", "durable", 1, ViewKind::Range);
+        catalog.shutdown_view_counter().await.unwrap();
+        drop(catalog);
+
+        let reopened = StorageCatalog::open(&path).expect("catalog should reopen");
+        let counts = reopened
+            .view_counts(
+                ViewFilter {
+                    processor: Some(IMAGE_PROCESSOR_ID.to_owned()),
+                    namespace: Some("products".into()),
+                    resource_id: Some("durable".into()),
+                    slot: Some(1),
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(counts.full_gets, 1);
+        assert_eq!(counts.range_gets, 1);
+    }
+
+    #[tokio::test]
+    async fn view_counts_are_partitioned_by_processor_and_support_resources_without_slots() {
+        let (_directory, catalog) = test_catalog();
+        catalog.start_view_counter_worker().unwrap();
+        catalog.record_processor_view("video", "products", "845", None, ViewKind::Full);
+        catalog.record_processor_view("xml", "products", "845", None, ViewKind::Range);
+        catalog.record_view("products", "845", 1, ViewKind::NotModified);
+        catalog
+            .reset_view_counts("products", "845", Some(1))
+            .await
+            .unwrap();
+        catalog.shutdown_view_counter().await.unwrap();
+
+        let video = catalog
+            .view_counts(
+                ViewFilter {
+                    processor: Some("video".into()),
+                    namespace: Some("products".into()),
+                    resource_id: Some("845".into()),
+                    slot: None,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(video.scope.processor.as_deref(), Some("video"));
+        assert_eq!(video.full_gets, 1);
+        assert_eq!(video.range_gets, 0);
+        assert_eq!(video.not_modified_gets, 0);
+
+        let all_processors = catalog
+            .view_counts(
+                ViewFilter {
+                    processor: None,
+                    namespace: Some("products".into()),
+                    resource_id: Some("845".into()),
+                    slot: None,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(all_processors.full_gets, 1);
+        assert_eq!(all_processors.range_gets, 1);
+        assert_eq!(all_processors.not_modified_gets, 0);
+        assert_eq!(all_processors.total_get_requests, 2);
+
+        catalog
+            .begin_scan("image-only-reconciliation")
+            .await
+            .unwrap();
+        catalog
+            .finish_scan("image-only-reconciliation")
+            .await
+            .unwrap();
+        let video_after_image_scan = catalog
+            .view_counts(
+                ViewFilter {
+                    processor: Some("video".into()),
+                    namespace: Some("products".into()),
+                    resource_id: Some("845".into()),
+                    slot: None,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(video_after_image_scan.full_gets, 1);
+    }
+
+    #[tokio::test]
+    async fn view_counts_migration_assigns_existing_rows_to_image_processor() {
+        let directory = tempfile::tempdir().expect("temporary catalog directory");
+        let path = directory.path().join("catalog.sqlite3");
+        let connection = Connection::open(&path).expect("legacy catalog should open");
+        connection
+            .execute_batch(
+                "CREATE TABLE storage_view_counts (
+                    namespace TEXT NOT NULL,
+                    resource_id TEXT NOT NULL,
+                    slot INTEGER NOT NULL,
+                    full_gets INTEGER NOT NULL DEFAULT 0,
+                    range_gets INTEGER NOT NULL DEFAULT 0,
+                    not_modified_gets INTEGER NOT NULL DEFAULT 0,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY(namespace, resource_id, slot)
+                );
+                INSERT INTO storage_view_counts VALUES ('products','845',1,4,2,1,12345);",
+            )
+            .expect("legacy schema and row should be created");
+        drop(connection);
+
+        let catalog = StorageCatalog::open(&path).expect("legacy catalog should migrate");
+        let counts = catalog
+            .view_counts(
+                ViewFilter {
+                    processor: Some(IMAGE_PROCESSOR_ID.to_owned()),
+                    namespace: Some("products".into()),
+                    resource_id: Some("845".into()),
+                    slot: Some(1),
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(counts.full_gets, 4);
+        assert_eq!(counts.range_gets, 2);
+        assert_eq!(counts.not_modified_gets, 1);
+        assert_eq!(counts.last_updated_at_ms, Some(12345));
+    }
+
+    #[tokio::test]
+    async fn completed_inventory_drops_view_counts_for_removed_storage_objects() {
+        let (_directory, catalog) = test_catalog();
+        catalog.start_view_counter_worker().unwrap();
+        catalog.record_view("products", "removed", 1, ViewKind::Full);
+        catalog.shutdown_view_counter().await.unwrap();
+
+        catalog.begin_scan("empty-current-scan").await.unwrap();
+        catalog.finish_scan("empty-current-scan").await.unwrap();
+        let counts = catalog
+            .view_counts(
+                ViewFilter {
+                    processor: Some(IMAGE_PROCESSOR_ID.to_owned()),
+                    namespace: Some("products".into()),
+                    resource_id: Some("removed".into()),
+                    slot: None,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(counts.total_get_requests, 0);
+    }
+
+    #[test]
+    fn view_counter_queue_is_bounded_and_reports_dropped_events() {
+        let (_directory, catalog) = test_catalog();
+        for index in 0..VIEW_QUEUE_CAPACITY {
+            catalog.record_view("products", &index.to_string(), 1, ViewKind::Full);
+        }
+        assert_eq!(catalog.dropped_view_events.load(Ordering::Relaxed), 0);
+        catalog.record_view("products", "overflow", 1, ViewKind::Full);
+        assert_eq!(catalog.dropped_view_events.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn findings_cursor_is_url_safe_and_validated() {
         let encoded = encode_findings_cursor("products/845/01.webp", "output_size_exceeds_policy");
@@ -2089,6 +2824,17 @@ mod tests {
             )
         );
         assert!(decode_findings_cursor("bad-cursor").is_err());
+    }
+
+    #[test]
+    fn processor_filters_accept_future_processor_slugs_only() {
+        assert!(validate_processor_id("image").is_ok());
+        assert!(validate_processor_id("video").is_ok());
+        assert!(validate_processor_id("xml-v2").is_ok());
+        assert!(validate_processor_id("").is_err());
+        assert!(validate_processor_id("Video").is_err());
+        assert!(validate_processor_id("video/xml").is_err());
+        assert!(validate_processor_id(&"a".repeat(65)).is_err());
     }
 
     #[tokio::test]
