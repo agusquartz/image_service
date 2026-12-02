@@ -278,10 +278,70 @@ PY
         done
         [[ "$inventory_ready" == true ]] || fail "LocalFS reconciliation did not index the audit fixture"
 
+        local views_route="$base_url/api/storage/views"
+        local image_route="$base_url/api/images/products/audit-fixture/1"
+        expect_status 401 "$tmp_dir/views-unauthorized" "$views_route?namespace=products&resource_id=audit-fixture"
+        expect_status 200 "$tmp_dir/views-full-get" -H "Authorization: Bearer $api_key" "$image_route"
+        expect_status 206 "$tmp_dir/views-range-get" -H "Authorization: Bearer $api_key" \
+            -H 'Range: bytes=0-9' "$image_route"
+        expect_status 200 "$tmp_dir/views-head" --head -H "Authorization: Bearer $api_key" "$image_route"
+        local views_ready=false
+        for _ in $(seq 1 100); do
+            status="$(curl --silent --show-error --output "$tmp_dir/views.json" --write-out '%{http_code}' \
+                -H "Authorization: Bearer $api_key" \
+                "$views_route?processor=image&namespace=products&resource_id=audit-fixture&slot=1")"
+            if [[ "$status" == 200 ]] && python3 - "$tmp_dir/views.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    value = json.load(f)
+sys.exit(0 if value["full_gets"] == 1 and value["range_gets"] == 1
+         and value["not_modified_gets"] == 0 and value["counts_are_approximate"]
+         and value["scope"]["processor"] == "image"
+         and value["dropped_events_since_startup"] == 0 else 1)
+PY
+            then
+                views_ready=true
+                break
+            fi
+            sleep 0.1
+        done
+        [[ "$views_ready" == true ]] || fail "view counts did not distinguish full GET, Range GET, and HEAD"
+        expect_status 200 "$tmp_dir/views-video-scope" \
+            -H "Authorization: Bearer $api_key" \
+            "$views_route?processor=video&namespace=products&resource_id=audit-fixture"
+        python3 - "$tmp_dir/views-video-scope" <<'PY' || fail "view query did not accept a future processor scope"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    value = json.load(f)
+assert value["scope"]["processor"] == "video", value
+assert value["total_get_requests"] == 0, value
+PY
+        expect_status 400 "$tmp_dir/views-invalid-processor" \
+            -H "Authorization: Bearer $api_key" \
+            "$views_route?processor=Video&namespace=products"
+        expect_status 200 "$tmp_dir/views-put-replacement" --request PUT --form "image=@$image_file" \
+            -H "Authorization: Bearer $api_key" "$image_route"
+        expect_status 200 "$tmp_dir/views-after-put" -H "Authorization: Bearer $api_key" \
+            "$views_route?processor=image&namespace=products&resource_id=audit-fixture&slot=1"
+        python3 - "$tmp_dir/views-after-put" <<'PY' || fail "PUT reset accumulated image view counts"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    value = json.load(f)
+assert value["full_gets"] == 1 and value["range_gets"] == 1, value
+PY
+
         # The mutation journal must keep the completed dashboard snapshot in
         # sync with writes without waiting for another full reconciliation.
         expect_status 204 "$tmp_dir/audit-live-delete" --request DELETE \
             -H "Authorization: Bearer $api_key" "$base_url/api/images/products/audit-fixture/1"
+        expect_status 200 "$tmp_dir/audit-live-views-delete" \
+            -H "Authorization: Bearer $api_key" "$views_route?processor=image&namespace=products&resource_id=audit-fixture"
+        python3 - "$tmp_dir/audit-live-views-delete" <<'PY' || fail "DELETE did not reset the image view counters"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    value = json.load(f)
+assert value["total_get_requests"] == 0, value
+PY
         expect_status 200 "$tmp_dir/audit-live-usage-delete" \
             -H "Authorization: Bearer $api_key" "$base_url/api/storage/usage?namespace=products&resource_id=audit-fixture"
         python3 - "$tmp_dir/audit-live-usage-delete" <<'PY' || fail "LocalFS DELETE did not immediately update usage totals"
@@ -292,6 +352,14 @@ assert value["object_count"] == 0 and value["total_bytes"] == 0, value
 PY
         expect_status 201 "$tmp_dir/audit-live-post" --request POST --form "image=@$image_file" \
             -H "Authorization: Bearer $api_key" "$base_url/api/images/products/audit-fixture/1"
+        expect_status 200 "$tmp_dir/audit-live-views-post" \
+            -H "Authorization: Bearer $api_key" "$views_route?processor=image&namespace=products&resource_id=audit-fixture"
+        python3 - "$tmp_dir/audit-live-views-post" <<'PY' || fail "recreated image did not start with fresh view counters"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    value = json.load(f)
+assert value["total_get_requests"] == 0, value
+PY
         expect_status 200 "$tmp_dir/audit-live-usage-post" \
             -H "Authorization: Bearer $api_key" "$base_url/api/storage/usage?namespace=products&resource_id=audit-fixture"
         python3 - "$tmp_dir/audit-live-usage-post" <<'PY' || fail "LocalFS POST did not immediately update usage totals"

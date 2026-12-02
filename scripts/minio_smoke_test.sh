@@ -173,13 +173,37 @@ snapshot_object="$minio_url/$bucket/minio-smoke/snapshot-read/01.webp"
 printf 'snapshot-version-a' >"$tmp_dir/snapshot-a.bin"
 printf 'snapshot-version-b-is-longer' >"$tmp_dir/snapshot-b.bin"
 put_snapshot_version() {
-    curl --fail --silent --show-error \
-        --aws-sigv4 "aws:amz:us-east-1:s3" \
-        --user "$access_key:$secret_key" \
-        --upload-file "$1" "$snapshot_object" >/dev/null
+    local response_file="$tmp_dir/snapshot-put-response"
+    local error_file="$tmp_dir/snapshot-put-error"
+    local http_status="000"
+    local curl_status=0
+    for attempt in $(seq 1 5); do
+        if http_status="$(curl --fail --silent --show-error \
+            --output "$response_file" --write-out '%{http_code}' \
+            --aws-sigv4 "aws:amz:us-east-1:s3" \
+            --user "$access_key:$secret_key" \
+            --upload-file "$1" "$snapshot_object" 2>"$error_file")"; then
+            curl_status=0
+        else
+            curl_status=$?
+            [[ -n "$http_status" ]] || http_status="000"
+        fi
+        if [[ "$curl_status" == 0 && "$http_status" == 200 ]]; then
+            return 0
+        fi
+        if [[ "$http_status" != 000 || "$curl_status" == 22 ]]; then
+            fail "MinIO snapshot PUT returned HTTP $http_status: $(cat "$response_file" 2>/dev/null || true) $(cat "$error_file" 2>/dev/null || true)"
+        fi
+        sleep "0.$((attempt * 2))"
+    done
+    fail "MinIO snapshot PUT failed after transient transport retries: $(cat "$error_file" 2>/dev/null || true)"
 }
 put_snapshot_version "$tmp_dir/snapshot-a.bin"
 (
+    # EXIT traps are reset to the shell's original trap settings in a
+    # subshell, so `trap - EXIT` can restore the parent cleanup handler here.
+    # Ignore EXIT in this writer so the parent retains ownership of cleanup.
+    trap '' EXIT
     for attempt in $(seq 1 40); do
         if (( attempt % 2 == 0 )); then
             put_snapshot_version "$tmp_dir/snapshot-b.bin"
@@ -190,11 +214,26 @@ put_snapshot_version "$tmp_dir/snapshot-a.bin"
 ) &
 writer_pid=$!
 for attempt in $(seq 1 40); do
-    status="$(curl --silent --dump-header "$tmp_dir/snapshot-$attempt.headers" \
-        --output "$tmp_dir/snapshot-$attempt.body" --write-out '%{http_code}' "$snapshot_route")"
+    snapshot_curl_status=0
+    for retry in $(seq 1 5); do
+        if status="$(curl --silent --show-error \
+            --dump-header "$tmp_dir/snapshot-$attempt.headers" \
+            --output "$tmp_dir/snapshot-$attempt.body" --write-out '%{http_code}' \
+            "$snapshot_route" 2>"$tmp_dir/snapshot-get-error")"; then
+            snapshot_curl_status=0
+            break
+        else
+            snapshot_curl_status=$?
+            sleep "0.$((retry * 2))"
+        fi
+    done
+    [[ "$snapshot_curl_status" == 0 ]] \
+        || fail "concurrent MinIO snapshot GET failed after retries: $(cat "$tmp_dir/snapshot-get-error" 2>/dev/null || true)"
     [[ "$status" == 200 ]] || fail "concurrent MinIO snapshot GET returned HTTP $status"
 done
-wait "$writer_pid"
+if ! wait "$writer_pid"; then
+    fail "concurrent MinIO snapshot writer failed"
+fi
 python3 - "$tmp_dir" <<'PY'
 import hashlib
 import pathlib
@@ -523,6 +562,56 @@ assert payload["object_count"] == 1 and payload["total_bytes"] > 0, payload
 assert payload["stale"] is False, payload
 PY
 
+views_route="$service_url/api/storage/views"
+views_image_route="$service_url/api/images/minio-smoke/resource-delete-extra/1"
+status="$(curl --silent --output "$tmp_dir/views-unauthorized.json" --write-out '%{http_code}' "$views_route?namespace=minio-smoke&resource_id=resource-delete-extra")"
+[[ "$status" == 401 ]] || fail "MinIO view counts did not require the storage API key"
+status="$(curl --silent --output "$tmp_dir/views-full-get.webp" --write-out '%{http_code}' \
+    --header 'Authorization: Bearer storage-usage-smoke-key' "$views_image_route")"
+[[ "$status" == 200 ]] || fail "MinIO full GET for view count returned HTTP $status"
+status="$(curl --silent --output "$tmp_dir/views-range-get.bin" --write-out '%{http_code}' \
+    --header 'Authorization: Bearer storage-usage-smoke-key' --header 'Range: bytes=0-9' "$views_image_route")"
+[[ "$status" == 206 ]] || fail "MinIO Range GET for view count returned HTTP $status"
+status="$(curl --silent --output /dev/null --write-out '%{http_code}' --head \
+    --header 'Authorization: Bearer storage-usage-smoke-key' "$views_image_route")"
+[[ "$status" == 200 ]] || fail "MinIO HEAD for view count returned HTTP $status"
+views_ready=false
+for _ in $(seq 1 50); do
+    status="$(curl --silent --output "$tmp_dir/views.json" --write-out '%{http_code}' \
+        --header 'Authorization: Bearer storage-usage-smoke-key' \
+        "$views_route?processor=image&namespace=minio-smoke&resource_id=resource-delete-extra&slot=1")"
+    if [[ "$status" == 200 ]] && python3 - "$tmp_dir/views.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    value = json.load(f)
+    # The earlier resource-delete test already read this sibling once.
+    sys.exit(0 if value["full_gets"] == 2 and value["range_gets"] == 1
+         and value["not_modified_gets"] == 0 and value["counts_are_approximate"]
+         and value["scope"]["processor"] == "image"
+         and value["dropped_events_since_startup"] == 0 else 1)
+PY
+    then
+        views_ready=true
+        break
+    fi
+    sleep 0.1
+done
+[[ "$views_ready" == true ]] || fail "MinIO view counts did not distinguish full GET, Range GET, and HEAD"
+status="$(curl --silent --output "$tmp_dir/views-put-replacement.json" --write-out '%{http_code}' \
+    --request PUT --header 'Authorization: Bearer storage-usage-smoke-key' \
+    --form "image=@$image_file" "$views_image_route")"
+[[ "$status" == 200 ]] || fail "MinIO PUT replacement for view count returned HTTP $status"
+status="$(curl --silent --output "$tmp_dir/views-after-put.json" --write-out '%{http_code}' \
+    --header 'Authorization: Bearer storage-usage-smoke-key' \
+    "$views_route?processor=image&namespace=minio-smoke&resource_id=resource-delete-extra&slot=1")"
+[[ "$status" == 200 ]] || fail "MinIO views query after PUT returned HTTP $status"
+python3 - "$tmp_dir/views-after-put.json" <<'PY' || fail "MinIO PUT reset accumulated image view counts"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    value = json.load(f)
+assert value["full_gets"] == 2 and value["range_gets"] == 1, value
+PY
+
 maintenance_info_route="$service_url/api/images/maintenance-smoke/1/1/info"
 maintenance_complete=false
 for _ in $(seq 1 150); do
@@ -548,6 +637,16 @@ live_route="$service_url/api/images/minio-smoke/resource-delete-extra/1"
 status="$(curl --silent --output /dev/null --write-out '%{http_code}' --request DELETE \
     --header 'Authorization: Bearer storage-usage-smoke-key' "$live_route")"
 [[ "$status" == 204 ]] || fail "MinIO catalog freshness DELETE returned HTTP $status"
+status="$(curl --silent --output "$tmp_dir/views-after-delete.json" --write-out '%{http_code}' \
+    --header 'Authorization: Bearer storage-usage-smoke-key' \
+    "$views_route?processor=image&namespace=minio-smoke&resource_id=resource-delete-extra")"
+[[ "$status" == 200 ]] || fail "MinIO views query after DELETE returned HTTP $status"
+python3 - "$tmp_dir/views-after-delete.json" <<'PY' || fail "MinIO DELETE did not reset view counts"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    value = json.load(f)
+assert value["total_get_requests"] == 0, value
+PY
 status="$(curl --silent --output "$tmp_dir/usage-after-delete.json" --write-out '%{http_code}' \
     --header 'Authorization: Bearer storage-usage-smoke-key' \
     "$usage_route?namespace=minio-smoke&resource_id=resource-delete-extra")"
@@ -562,6 +661,16 @@ status="$(curl --silent --output "$tmp_dir/live-upload.json" --write-out '%{http
     --request POST --header 'Authorization: Bearer storage-usage-smoke-key' \
     --form "image=@$image_file" "$live_route")"
 [[ "$status" == 201 ]] || fail "MinIO catalog freshness POST returned HTTP $status"
+status="$(curl --silent --output "$tmp_dir/views-after-post.json" --write-out '%{http_code}' \
+    --header 'Authorization: Bearer storage-usage-smoke-key' \
+    "$views_route?processor=image&namespace=minio-smoke&resource_id=resource-delete-extra")"
+[[ "$status" == 200 ]] || fail "MinIO views query after POST returned HTTP $status"
+python3 - "$tmp_dir/views-after-post.json" <<'PY' || fail "recreated MinIO image did not start with fresh view counts"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    value = json.load(f)
+assert value["total_get_requests"] == 0, value
+PY
 status="$(curl --silent --output "$tmp_dir/usage-after-post.json" --write-out '%{http_code}' \
     --header 'Authorization: Bearer storage-usage-smoke-key' \
     "$usage_route?namespace=minio-smoke&resource_id=resource-delete-extra")"
