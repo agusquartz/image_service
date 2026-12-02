@@ -98,6 +98,7 @@ jobs:
         with:
           scan-type: image
           image-ref: image-service:security
+          version: v0.77.0
           format: table
           exit-code: '1'
           ignore-unfixed: true
