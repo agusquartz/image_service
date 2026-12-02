@@ -30,7 +30,7 @@ The service includes several defensive measures:
 
 ## Deployment Isolation
 
-The intended deployment model is one service instance per customer. API keys, storage credentials, and service settings apply to the full instance; namespaces only organize that customer's resources and do not provide authorization boundaries. Separate instances and storage credentials keep customer data boundaries explicit and help limit application-level incidents to one deployment. Shared hosts, networks, clusters, or storage remain shared risks.
+The intended deployment model is one service instance per customer or operating organization. An ERP used by that organization may serve many of its own tenants through one instance by assigning one or more namespaces to each tenant, for example separate namespaces for products and profiles. This is only logical partitioning: API keys, storage credentials, and service settings apply to the full instance, and Image Service does not authorize tenants by namespace. The ERP must authenticate the user, derive the selected namespace server-side, and keep the shared service key private. Separate instances and storage credentials remain the service-enforced boundary; shared hosts, networks, clusters, or storage remain shared risks. See [Tenant Partitioning](tenant-partitioning.md) for schemes, examples, and limits.
 
 A production deployment should additionally consider:
 
@@ -65,7 +65,7 @@ The secure defaults are `required` for both. Set `IMAGE_READ_AUTH=none` for publ
 
 ## Customer Isolation
 
-The intended deployment is one service instance per customer. Authentication keys, authorization policies, and storage settings apply to an entire instance; they are not scoped to individual namespaces or resources. Separate instances and storage credentials make customer data boundaries explicit and limit the effect of an application-level failure to that deployment. Treat `namespace` only as an organization mechanism inside one customer's instance. Isolation at the service level does not remove risks from shared hosts, networks, clusters, or storage infrastructure.
+Keep credentials and storage settings dedicated to each customer deployment. An ERP may partition its own tenants by namespace, but this does not scope credentials or authorization; see [Tenant Partitioning](tenant-partitioning.md). Isolation at the service level does not remove risks from shared hosts, networks, clusters, or storage infrastructure.
 
 The presign endpoint also uses the read-auth policy. A successful response contains a temporary bearer capability: anyone holding the URL can read the image until it expires. Treat presigned URLs as secrets and keep `IMAGE_PRESIGN_TTL_SECONDS` as short as the application allows.
 
@@ -82,14 +82,18 @@ completion or during orphan cleanup at startup. The API does not expose a
 general job listing or cancellation endpoint.
 
 Storage usage reporting is opt-in through `IMAGE_STORAGE_USAGE_ENABLED`. When
-enabled, all `/api/storage/*` usage, reconciliation, and audit endpoints always
+enabled, all `/api/storage/*` usage, view-count, reconciliation, and audit endpoints always
 require `IMAGE_API_KEY`, even if image reads are public. The endpoints return
 `Cache-Control: no-store`; the aggregate storage totals are operational data,
 not public image metadata. Enabling reporting without a key prevents startup.
 The SQLite storage catalog contains object keys, namespace/resource/slot
-identifiers, sizes, validators, mutation journal entries, policy verification
-results, and audit findings. Protect and back up its volume with the same care
-as the durable job database.
+identifiers, sizes, validators, mutation journal entries, approximate GET
+counters, policy verification results, and audit findings. Protect and back up
+its volume with the same care as the durable job database. The shared view-count
+API is authenticated and accepts an optional processor filter so image, video,
+XML, and future storage processors can use the same reporting surface. Only the
+image processor currently emits view events. The counts stay in SQLite and do
+not add resource IDs as Prometheus labels.
 
 Explicit policy audits read and decode stored image contents in bounded
 batches but do not modify them. Separately, automatic verification can enqueue

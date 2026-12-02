@@ -625,7 +625,7 @@ choose local versus remote execution.
 Storage usage reporting is opt-in to preserve existing deployments. Set
 `IMAGE_STORAGE_USAGE_ENABLED=true` to initialize a separate persistent SQLite
 catalog, register the inventory, mutation-recovery, verification, maintenance,
-and audit jobs, and expose `GET /api/storage/usage`,
+and audit jobs, and expose `GET /api/storage/usage`, `GET /api/storage/views`,
 `POST /api/storage/reconcile`, and the policy audit endpoints described in the
 [HTTP API](api.md#storage-policy-audits). All reporting endpoints require
 `Authorization: Bearer <IMAGE_API_KEY>`, regardless of `IMAGE_READ_AUTH`; the
@@ -656,8 +656,21 @@ gates and uses existing memory and CPU limits. S3-compatible stores use
 conditional ETag writes; LocalFS compares metadata and writes under the
 resource lock. The replacement is journaled and checked again. Invalid or
 uninspectable inputs are recorded but are not automatically rewritten. The
-authenticated usage API exposes aggregate counts and bytes; it does not expose
-per-object verification or job progress.
+authenticated usage API exposes aggregate counts and bytes. The shared
+`/api/storage/views` API exposes full, Range, and conditional GET response
+counts across processors, optionally filtered by processor, namespace, resource,
+and slot. It lives under `/api/storage` so future video, XML, and other
+processors can report into the same storage dashboard and catalog instead of
+creating processor-specific metrics endpoints. The catalog and API support a
+processor identifier now; currently only the image processor records events.
+Video and XML examples are future integration points, not active counters. The
+views API does not expose per-object verification or job progress. View events
+use a bounded queue and batch writes so image GETs do not wait on SQLite. Counts
+are approximate: they may lag by up to 250 ms in normal operation, events can be
+dropped if the queue fills, and a crash can lose the unflushed batch. The
+`dropped_events_since_startup` response field reports queue overflow for the
+current process. PUT preserves accumulated image counts; DELETE resets counts
+for the deleted image slot or resource.
 
 `IMAGE_STORAGE_CATALOG_DB_PATH` selects the catalog database. When omitted, it
 uses `storage-catalog.sqlite3` beside `IMAGE_JOB_DB_PATH`. Keep its SQLite WAL

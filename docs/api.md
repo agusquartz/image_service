@@ -35,6 +35,7 @@ OPTIONS /api/image-uploads
 OPTIONS /api/image-uploads/{upload_id}
 
 GET  /api/storage/usage
+GET  /api/storage/views
 POST /api/storage/reconcile
 POST /api/storage/audits
 GET  /api/storage/audits/{audit_id}
@@ -96,6 +97,83 @@ GET /api/storage/usage?namespace=products&resource_id=845
 GET /api/storage/usage?namespace=products&resource_id=845&slot=1
 ```
 
+`GET /api/storage/views` reports read-response counts from the shared storage
+catalog. It is under `/api/storage` because these counts describe storage
+activity across processors, while content routes remain under processor APIs
+such as `/api/images`, `/api/video`, or `/api/xml`. The optional `processor`
+filter selects one producer; omitting it aggregates all processors. The other
+filters narrow the result to a namespace, resource, or slot when that processor
+uses slots:
+
+```text
+GET /api/storage/views
+GET /api/storage/views?processor=image
+GET /api/storage/views?namespace=products
+GET /api/storage/views?processor=image&namespace=products&resource_id=845&slot=1
+GET /api/storage/views?processor=video&namespace=products&resource_id=845
+GET /api/storage/views?processor=xml&namespace=products&resource_id=845
+```
+
+For example, a dashboard can request the views for image slot `1` of product
+`845` with the fourth URL, or aggregate reads for that product's video with the
+fifth URL. A processor without slots omits `slot`. The response `scope` echoes
+the supplied filters; a `null` processor means the returned totals include all
+processors. Processor IDs are lowercase identifiers such as `image`, `video`,
+and `xml`, up to 64 characters.
+
+Example response for one image slot:
+
+```json
+{
+  "scope": {
+    "processor": "image",
+    "namespace": "products",
+    "resource_id": "845",
+    "slot": 1
+  },
+  "full_gets": 120,
+  "range_gets": 8,
+  "not_modified_gets": 35,
+  "total_get_requests": 163,
+  "last_updated_at_ms": 1796234567890,
+  "dropped_events_since_startup": 0,
+  "counts_are_approximate": true,
+  "flush_interval_ms": 250
+}
+```
+
+The storage catalog and query contract are processor-generic, but the current
+HTTP image processor is the only producer of view events. Video and XML URLs
+above illustrate the intended extension point; their counters remain zero
+until those processors are implemented and record their GET responses.
+
+The endpoint requires `IMAGE_STORAGE_USAGE_ENABLED=true` and
+`Authorization: Bearer <IMAGE_API_KEY>`, just like the storage usage endpoint.
+`full_gets` counts successful full-representation `200 OK` GET responses,
+`range_gets` counts partial `206 Partial Content` responses, and
+`not_modified_gets` counts conditional `304 Not Modified` GET responses.
+`total_get_requests` is their sum. HEAD, failed requests, and unsatisfiable
+ranges are excluded. A Range response is counted separately for each request;
+these are HTTP read counts, not unique people or confirmed human views. A GET
+that starts a response and then loses its client is included because the
+service cannot know whether the client displayed the bytes.
+
+The route only queries the local SQLite catalog. Successful GET counts are
+coalesced in a bounded in-memory queue and flushed to SQLite in batches, at
+least every 250 ms under normal operation. Counts can therefore lag briefly.
+If the queue fills, new events are dropped instead of slowing image delivery;
+`dropped_events_since_startup` reports process-wide drops across all processor
+queues, even when the query filters to one processor. A process crash may also
+lose events that had not yet reached SQLite. `counts_are_approximate` is always
+true, and `last_updated_at_ms` identifies the latest persisted update within
+the selected scope. The
+endpoint is `Cache-Control: no-store`.
+
+PUT preserves the resource's accumulated counts. Deleting a slot resets that
+slot's counts; deleting a resource resets all its slot counts. A later
+recreation starts with zero counts. The counters are not exported as
+per-resource Prometheus labels, avoiding high-cardinality metrics.
+
 The endpoint only reads the local SQLite catalog; it never scans LocalFS or
 S3 synchronously. The response includes scan status, the last completed scan
 time, snapshot age, and a `stale` flag. Counts cover objects with canonical
@@ -121,6 +199,13 @@ with its own contract or tenant records. This is a reporting endpoint, not an
 atomic quota reservation: applications that must prevent concurrent uploads
 from exceeding an entitlement need to reserve capacity in their own write
 flow.
+
+An ERP may query usage for any namespace it assigns to an authenticated
+tenant, including separate namespaces for categories such as products and user
+profiles. The service API key is instance-wide and the service does not enforce
+that tenant-to-namespace mapping. The ERP backend must authorize the user and
+derive the selected namespace. See [Tenant Partitioning](tenant-partitioning.md)
+for examples.
 
 `POST /api/storage/reconcile` requests an immediate reconciliation and returns
 `202 Accepted` (request queued for background processing) with a durable job ID. The job still obeys the configured idle
