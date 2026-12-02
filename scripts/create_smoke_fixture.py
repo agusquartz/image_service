@@ -14,10 +14,12 @@ def png_chunk(kind: bytes, data: bytes) -> bytes:
 
 
 def main() -> None:
-    if len(sys.argv) != 2:
-        raise SystemExit(f"usage: {sys.argv[0]} OUTPUT.png")
+    if len(sys.argv) not in (2, 4):
+        raise SystemExit(f"usage: {sys.argv[0]} OUTPUT.png [WIDTH HEIGHT]")
 
-    width, height = 128, 96
+    width, height = (128, 96) if len(sys.argv) == 2 else map(int, sys.argv[2:4])
+    if width < 1 or height < 1:
+        raise SystemExit("WIDTH and HEIGHT must be positive")
     rng = random.Random(20261202)
     rows = b"".join(bytes((0,)) + rng.randbytes(width * 3) for _ in range(height))
     png = b"\x89PNG\r\n\x1a\n"

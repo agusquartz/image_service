@@ -50,6 +50,11 @@ if [[ ! -f "$image_file" ]]; then
     echo "Generated a temporary smoke-test image fixture."
 fi
 
+# Keep race and graceful-shutdown uploads in flight independently of the
+# caller's chosen fixture size.
+race_image_file="$tmp_dir/race-upload.png"
+python3 "$script_dir/create_smoke_fixture.py" "$race_image_file" 768 512
+
 fail() {
     echo "FAIL: $*" >&2
     if [[ -n "$container_id" ]]; then
@@ -936,7 +941,7 @@ expect_status 404 "$tmp_dir/no-auth-metrics-disabled" "$base_url/metrics"
 
 slot_race_route="$base_url/api/images/products/concurrent-slot/1"
 curl --silent --output "$tmp_dir/slot-race-upload.json" --write-out '%{http_code}' \
-    --limit-rate 512k --form "image=@$image_file" "$slot_race_route" \
+    --limit-rate 512k --form "image=@$race_image_file" "$slot_race_route" \
     >"$tmp_dir/slot-race-upload.status" &
 upload_pid=$!
 sleep 0.5
@@ -950,7 +955,7 @@ expect_status 404 "$tmp_dir/slot-race-get" "$slot_race_route"
 
 resource_race_route="$base_url/api/images/products/concurrent-resource"
 curl --silent --output "$tmp_dir/resource-race-upload.json" --write-out '%{http_code}' \
-    --limit-rate 512k --form "image=@$image_file" "$resource_race_route/1" \
+    --limit-rate 512k --form "image=@$race_image_file" "$resource_race_route/1" \
     >"$tmp_dir/resource-race-upload.status" &
 upload_pid=$!
 sleep 0.5
@@ -964,7 +969,7 @@ expect_status 404 "$tmp_dir/resource-race-get" "$resource_race_route/1"
 
 cancel_route="$base_url/api/images/products/cancelled-upload/1"
 curl --silent --output "$tmp_dir/cancelled-upload.json" --write-out '%{http_code}' \
-    --limit-rate 512k --form "image=@$image_file" "$cancel_route" \
+    --limit-rate 512k --form "image=@$race_image_file" "$cancel_route" \
     >"$tmp_dir/cancelled-upload.status" &
 upload_pid=$!
 sleep 0.5
@@ -1007,7 +1012,7 @@ echo "PASS: IMAGE_METRICS_AUTH=false permits metrics scraping without an API key
 start_service default
 shutdown_route="$base_url/api/images/products/shutdown-drain/1"
 curl --silent --show-error --output "$tmp_dir/shutdown-upload.json" --write-out '%{http_code}' \
-    --limit-rate 128k --form "image=@$image_file" \
+    --limit-rate 128k --form "image=@$race_image_file" \
     -H "Authorization: Bearer $api_key" "$shutdown_route" \
     >"$tmp_dir/shutdown-upload.status" &
 upload_pid=$!

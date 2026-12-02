@@ -45,7 +45,7 @@ PY
 }
 
 cleanup() {
-    docker rm --force "$service_name" "$minio_name" >/dev/null 2>&1 || true
+    docker rm --force --volumes "$service_name" "$minio_name" >/dev/null 2>&1 || true
     docker network rm "$network" >/dev/null 2>&1 || true
     rm -rf "$tmp_dir"
 }
@@ -59,6 +59,8 @@ if [[ ! -f "$image_file" ]]; then
     python3 "$repo_dir/scripts/create_smoke_fixture.py" "$image_file"
     echo "Generated a temporary smoke-test image fixture."
 fi
+race_image_file="$tmp_dir/race-upload.png"
+python3 "$repo_dir/scripts/create_smoke_fixture.py" "$race_image_file" 768 512
 docker image inspect "$image_name" >/dev/null 2>&1 || fail "service image not found: $image_name (build it first)"
 docker image inspect "$minio_image" >/dev/null 2>&1 || fail "MinIO image not found: $minio_image (pull it first)"
 
@@ -109,7 +111,7 @@ for attempt in $(seq 1 5); do
 done
 [[ "$bucket_created" == true ]] || fail "MinIO bucket creation failed after transient transport retries: $(cat "$tmp_dir/bucket-create-error" 2>/dev/null || true)"
 
-docker run --detach --rm \
+docker run --detach \
     --name "$service_name" \
     --network "$network" \
     --publish 127.0.0.1::3000 \
@@ -431,6 +433,43 @@ assert value["job_id"] == sys.argv[2] and value["status"] == "succeeded", value
 PY
 echo "PASS: MinIO durable async image POST/PUT, status, conflicts, and idempotent retry"
 
+# Restart only the service while retaining its anonymous job database volume
+# and MinIO objects. Completed job records and published image bytes must both
+# remain available after startup recovery.
+docker restart --time 35 "$service_name" >/dev/null || fail "Image Service did not restart cleanly against MinIO"
+service_port="$(docker port "$service_name" 3000/tcp | awk -F: 'NR == 1 {print $NF}')"
+[[ -n "$service_port" ]] || fail "could not determine the Image Service port after restart"
+service_url="http://127.0.0.1:$service_port"
+image_route="$service_url/api/images/minio-smoke/1/1"
+service_ready=false
+for _ in $(seq 1 100); do
+    status="$(curl --silent --show-error --max-time 5 --output /dev/null --write-out '%{http_code}' \
+        "$service_url/health/ready")" || status="000"
+    if [[ "$status" == 204 ]]; then
+        service_ready=true
+        break
+    fi
+    sleep 0.2
+done
+[[ "$service_ready" == true ]] || fail "Image Service did not become ready after restart (HTTP $status)"
+for job_id in "$async_job_id" "$async_put_job_id"; do
+    status="$(curl --silent --show-error --output "$tmp_dir/restarted-job.json" --write-out '%{http_code}' \
+        -H 'Authorization: Bearer storage-usage-smoke-key' "$service_url/api/image-jobs/$job_id")"
+    [[ "$status" == 200 ]] || fail "MinIO async job $job_id was not available after restart (HTTP $status)"
+    python3 - "$tmp_dir/restarted-job.json" "$job_id" <<'PY' || fail "MinIO async job state did not survive service restart"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    value = json.load(f)
+assert value["job_id"] == sys.argv[2] and value["status"] == "succeeded", value
+PY
+done
+status="$(curl --silent --show-error --output "$tmp_dir/restarted-image.webp" --write-out '%{http_code}' \
+    -H 'Authorization: Bearer storage-usage-smoke-key' \
+    "$service_url/api/images/minio-smoke/async-resource/1")"
+[[ "$status" == 200 && -s "$tmp_dir/restarted-image.webp" ]] \
+    || fail "MinIO image result was unavailable after Image Service restart (HTTP $status)"
+echo "PASS: completed async jobs and MinIO objects survive Image Service restart"
+
 # Seed a legacy slot above the configured creation ceiling directly in S3.
 curl --fail --silent --show-error \
     --aws-sigv4 "aws:amz:us-east-1:s3" \
@@ -513,7 +552,7 @@ PY
 # The DELETE response must not be followed by a stale upload publishing again.
 slot_race_route="$service_url/api/images/minio-smoke/concurrent-slot/1"
 curl --silent --output "$tmp_dir/slot-race-upload.json" --write-out '%{http_code}' \
-    --limit-rate 512k --form "image=@$image_file" "$slot_race_route" \
+    --limit-rate 512k --form "image=@$race_image_file" "$slot_race_route" \
     >"$tmp_dir/slot-race-upload.status" &
 upload_pid=$!
 sleep 0.5
@@ -528,7 +567,7 @@ status="$(curl --silent --output /dev/null --write-out '%{http_code}' "$slot_rac
 
 resource_race_route="$service_url/api/images/minio-smoke/concurrent-resource"
 curl --silent --output "$tmp_dir/resource-race-upload.json" --write-out '%{http_code}' \
-    --limit-rate 512k --form "image=@$image_file" "$resource_race_route/1" \
+    --limit-rate 512k --form "image=@$race_image_file" "$resource_race_route/1" \
     >"$tmp_dir/resource-race-upload.status" &
 upload_pid=$!
 sleep 0.5
@@ -543,7 +582,7 @@ status="$(curl --silent --output /dev/null --write-out '%{http_code}' "$resource
 
 cancel_route="$service_url/api/images/minio-smoke/cancelled-upload/1"
 curl --silent --output "$tmp_dir/cancelled-upload.json" --write-out '%{http_code}' \
-    --limit-rate 512k --form "image=@$image_file" "$cancel_route" \
+    --limit-rate 512k --form "image=@$race_image_file" "$cancel_route" \
     >"$tmp_dir/cancelled-upload.status" &
 upload_pid=$!
 sleep 0.5
