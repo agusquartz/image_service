@@ -186,7 +186,8 @@ fn process_image_blocking(
     let already_compliant_webp = format == ImageFormat::WebP
         && !animated_webp
         && orientation == Orientation::NoTransforms
-        && dimensions == (request.output_width, request.output_height)
+        && dimensions.0 <= request.output_width
+        && dimensions.1 <= request.output_height
         && request.source.len() <= request.max_output_bytes;
     let result = if already_compliant_webp {
         // The input has already been fully decoded and validated. Reuse its
@@ -273,23 +274,28 @@ pub fn declared_mime_is_acceptable(declared_mime: Option<&str>, format: ImageFor
     }
 }
 
-/// Center-crops to the configured aspect ratio and resamples to the requested
-/// dimensions. It finds the highest WebP quality that fits the byte limit. If
-/// even quality 0 is too large, it progressively reduces dimensions, always
-/// resizing from the same cropped source pixels.
+/// Leaves images within the configured maximum dimensions uncropped. If either
+/// side exceeds its bound, center-crops to the configured aspect ratio and
+/// scales down only as needed. It finds the highest WebP quality that fits the
+/// byte limit, reducing dimensions further only if quality 0 is still too big.
 fn compress_webp(
     image: DynamicImage,
     max_output_bytes: usize,
     output_width: u32,
     output_height: u32,
 ) -> Result<(Vec<u8>, u32, u32), ProcessingError> {
-    let cropped = crop_to_target_ratio(image, output_width, output_height);
-    let (mut width, mut height) = (output_width, output_height);
+    let bounded_source = crop_to_target_ratio(image, output_width, output_height);
+    let (mut width, mut height) = dimensions_within_bounds(
+        bounded_source.width(),
+        bounded_source.height(),
+        output_width,
+        output_height,
+    );
 
     loop {
-        let resized = (cropped.width() != width || cropped.height() != height)
-            .then(|| cropped.resize_exact(width, height, FilterType::Lanczos3));
-        let target = resized.as_ref().unwrap_or(&cropped);
+        let resized = (bounded_source.width() != width || bounded_source.height() != height)
+            .then(|| bounded_source.resize_exact(width, height, FilterType::Lanczos3));
+        let target = resized.as_ref().unwrap_or(&bounded_source);
         if let Some(encoded) = encode_webp_with_limit(target, max_output_bytes, width, height) {
             return Ok((encoded, width, height));
         }
@@ -300,14 +306,73 @@ fn compress_webp(
             )));
         }
 
-        let next_width = ((width as f32 * 0.8).floor() as u32).max(1);
-        let next_height = ((height as f32 * 0.8).floor() as u32).max(1);
-        if (next_width, next_height) == (width, height) {
+        let next_max_width = ((width as f32 * 0.8).floor() as u32).max(1);
+        let next_max_height = ((height as f32 * 0.8).floor() as u32).max(1);
+        let next_dimensions = dimensions_within_bounds(
+            bounded_source.width(),
+            bounded_source.height(),
+            next_max_width,
+            next_max_height,
+        );
+        if next_dimensions == (width, height) {
             return Err(ProcessingError::InvalidInput(format!(
                 "The configured output byte limit ({max_output_bytes}) is too small for a WebP image"
             )));
         }
-        (width, height) = (next_width, next_height);
+        (width, height) = next_dimensions;
+    }
+}
+
+fn crop_to_target_ratio(image: DynamicImage, max_width: u32, max_height: u32) -> DynamicImage {
+    let source_width = image.width();
+    let source_height = image.height();
+    if source_width <= max_width && source_height <= max_height {
+        return image;
+    }
+
+    let source_ratio = source_width as u64 * max_height as u64;
+    let target_ratio = source_height as u64 * max_width as u64;
+
+    if source_ratio == target_ratio {
+        return image;
+    }
+
+    let (crop_x, crop_y, crop_width, crop_height) = if source_ratio > target_ratio {
+        let width = ((source_height as u64 * max_width as u64) / max_height as u64)
+            .clamp(1, source_width as u64) as u32;
+        ((source_width - width) / 2, 0, width, source_height)
+    } else {
+        let height = ((source_width as u64 * max_height as u64) / max_width as u64)
+            .clamp(1, source_height as u64) as u32;
+        (0, (source_height - height) / 2, source_width, height)
+    };
+
+    image.crop_imm(crop_x, crop_y, crop_width, crop_height)
+}
+
+/// Returns source dimensions unchanged when they fit. Otherwise scales them
+/// down into the configured bounding box, preserving aspect ratio.
+fn dimensions_within_bounds(
+    source_width: u32,
+    source_height: u32,
+    max_width: u32,
+    max_height: u32,
+) -> (u32, u32) {
+    if source_width <= max_width && source_height <= max_height {
+        return (source_width, source_height);
+    }
+
+    let source_width = source_width as u64;
+    let source_height = source_height as u64;
+    let max_width = max_width as u64;
+    let max_height = max_height as u64;
+
+    if source_width * max_height > source_height * max_width {
+        let height = (source_height * max_width / source_width).max(1);
+        (max_width as u32, height as u32)
+    } else {
+        let width = (source_width * max_height / source_height).max(1);
+        (width as u32, max_height as u32)
     }
 }
 
@@ -343,46 +408,11 @@ fn encode_webp_with_limit(
     best
 }
 
-fn crop_to_target_ratio(
-    image: DynamicImage,
-    output_width: u32,
-    output_height: u32,
-) -> DynamicImage {
-    let (source_width, source_height) = (image.width(), image.height());
-    let source_ratio = source_width as u64 * output_height as u64;
-    let target_ratio = source_height as u64 * output_width as u64;
-
-    if source_ratio == target_ratio {
-        return image;
-    }
-
-    let (crop_x, crop_y, crop_width, crop_height) = if source_ratio > target_ratio {
-        let width = ((source_height as u64 * output_width as u64) / output_height as u64)
-            .clamp(1, source_width as u64) as u32;
-        ((source_width - width) / 2, 0, width, source_height)
-    } else {
-        let height = ((source_width as u64 * output_height as u64) / output_width as u64)
-            .clamp(1, source_height as u64) as u32;
-        (0, (source_height - height) / 2, source_width, height)
-    };
-
-    image.crop_imm(crop_x, crop_y, crop_width, crop_height)
-}
-
-#[cfg(test)]
-fn crop_and_resize(image: DynamicImage, output_width: u32, output_height: u32) -> DynamicImage {
-    crop_to_target_ratio(image, output_width, output_height).resize_exact(
-        output_width,
-        output_height,
-        FilterType::Lanczos3,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         DEFAULT_MAX_DECODE_ALLOC, DEFAULT_MAX_IMAGE_DIMENSION, ImageProcessor, compress_webp,
-        crop_and_resize, declared_mime_is_acceptable, inspect_image,
+        crop_to_target_ratio, declared_mime_is_acceptable, dimensions_within_bounds, inspect_image,
     };
     use bytes::Bytes;
     use processor_contract::{ProcessingRequest, Processor};
@@ -458,41 +488,58 @@ mod tests {
     }
 
     #[test]
-    fn center_crops_sides_to_match_the_target_aspect_ratio() {
-        let source = image::RgbImage::from_fn(4, 2, |x, y| image::Rgb([x as u8, y as u8, 0]));
-        let output = crop_and_resize(image::DynamicImage::ImageRgb8(source.clone()), 2, 2);
-        assert_eq!((output.width(), output.height()), (2, 2));
-        assert_eq!(output.to_rgb8().get_pixel(0, 0), source.get_pixel(1, 0));
-        assert_eq!(output.to_rgb8().get_pixel(1, 1), source.get_pixel(2, 1));
+    fn fits_source_dimensions_inside_maximum_bounds_without_upscaling() {
+        assert_eq!(dimensions_within_bounds(1024, 576, 1024, 1024), (1024, 576));
+        assert_eq!(dimensions_within_bounds(1024, 576, 2048, 2048), (1024, 576));
+        assert_eq!(
+            dimensions_within_bounds(2000, 1000, 1024, 1024),
+            (1024, 512)
+        );
+        assert_eq!(
+            dimensions_within_bounds(1000, 2000, 1024, 1024),
+            (512, 1024)
+        );
     }
 
     #[test]
-    fn encodes_at_exact_dimensions_and_within_configured_byte_limit() {
+    fn crops_only_when_a_source_side_exceeds_its_maximum() {
+        let source = image::RgbImage::from_fn(4, 2, |x, y| image::Rgb([x as u8, y as u8, 0]));
+        let kept = crop_to_target_ratio(image::DynamicImage::ImageRgb8(source.clone()), 4, 4);
+        assert_eq!((kept.width(), kept.height()), (4, 2));
+
+        let cropped = crop_to_target_ratio(image::DynamicImage::ImageRgb8(source.clone()), 2, 2);
+        assert_eq!((cropped.width(), cropped.height()), (2, 2));
+        assert_eq!(cropped.to_rgb8().get_pixel(0, 0), source.get_pixel(1, 0));
+        assert_eq!(cropped.to_rgb8().get_pixel(1, 1), source.get_pixel(2, 1));
+    }
+
+    #[test]
+    fn crops_exceeding_dimensions_then_scales_to_fit_maximum_bounds() {
         let image = image::DynamicImage::new_rgb8(2000, 1000);
         let (output, width, height) = compress_webp(image, 1024 * 1024, 1024, 1024)
             .expect("image should fit the configured byte limit");
         let decoded = image::load_from_memory_with_format(&output, image::ImageFormat::WebP)
             .expect("output should be valid WebP");
         assert_eq!((decoded.width(), decoded.height()), (width, height));
-        assert_eq!((width, height), (1024, 1024));
+        assert_eq!((width, height), (1000, 1000));
         assert!(output.len() <= 1024 * 1024);
     }
 
     #[test]
-    fn preserves_compliant_webp_bytes_without_reencoding_or_copying() {
-        let source = Bytes::from(webp(32, 32));
+    fn preserves_smaller_compliant_webp_bytes_without_reencoding_or_copying() {
+        let source = Bytes::from(webp(1024, 576));
         let source_ptr = source.as_ptr();
         let output = ImageProcessor
-            .process(request(source.clone(), source.len(), 32, 32))
+            .process(request(source.clone(), source.len(), 1024, 1024))
             .expect("compliant WebP should be accepted");
 
         assert_eq!(output.bytes, source);
         assert_eq!(output.bytes.as_ptr(), source_ptr);
-        assert_eq!((output.width, output.height), (32, 32));
+        assert_eq!((output.width, output.height), (1024, 576));
     }
 
     #[test]
-    fn resizes_webp_when_dimensions_do_not_match_the_configured_target() {
+    fn resizes_webp_when_either_dimension_exceeds_its_maximum() {
         let source = webp(32, 16);
         let output = ImageProcessor
             .process(request(Bytes::from(source.clone()), 1024 * 1024, 16, 16))
