@@ -138,11 +138,46 @@ The repository should commit `Cargo.lock`, and automated builds should use `--lo
 
 ## Distroless Docker Image
 
-Build the multi-stage image:
+The `Dockerfile` uses multi-stage builds so the Rust compiler and build
+dependencies stay out of the deployable image:
+
+1. `builder` uses the Rust toolchain to compile the selected Cargo features for
+   the requested target platform.
+2. `binary` is a `scratch` export target containing only the compiled Linux
+   executable. It is useful for release artifacts and is not the default
+   container runtime.
+3. `runtime` copies the executable and its writable state directory into a
+   Distroless runtime image. It runs as the non-root Distroless user and does
+   not include a shell, package manager, Rust toolchain, or source tree.
+
+Docker only includes the final target's filesystem layers in the resulting
+image. BuildKit may retain builder layers in its local cache, but those cached
+layers are not shipped to a registry with the runtime image. This reduces the
+published image size and runtime contents; it does not make the executable
+itself smaller. The Compose file, when used by a deployment, orchestrates
+containers and settings; it is not what makes the image multi-stage or small.
+
+Build the default runtime target:
 
 ```bash
 docker build -t image-service:local .
 ```
+
+To export just the platform-specific executable instead of building a runtime
+image:
+
+```bash
+docker buildx build --platform linux/amd64 --target binary \
+  --output type=local,dest=./dist/amd64 .
+docker buildx build --platform linux/arm64 --target binary \
+  --output type=local,dest=./dist/arm64 .
+```
+
+The exported file is named `image_service`. Building for `linux/arm64` on an
+Apple Silicon Mac targets the same Linux ARM64 platform used by Ampere and
+cloud ARM instances; Docker Desktop supplies the Linux VM. Building for
+`linux/amd64` on Apple Silicon may use emulation and is generally slower than
+building on a native x86-64 runner.
 
 The runtime stage uses Distroless and runs as its non-root user. The HTTP server must bind to `0.0.0.0` inside the container:
 
