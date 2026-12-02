@@ -61,16 +61,17 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Build runtime container
+        id: build_runtime
         run: docker build --target runtime --tag image-service:ci .
 
       - name: Run LocalFS concurrency and failure smoke tests
         run: bash scripts/smoke_test.sh image-service:ci
 
-      - name: Pull MinIO-compatible storage image
-        run: docker pull pgsty/minio@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
-
       - name: Run MinIO concurrency and failure smoke tests
+        if: ${{ !cancelled() && steps.build_runtime.outcome == 'success' }}
         env:
           IMAGE_SERVICE_IMAGE: image-service:ci
           MINIO_IMAGE: pgsty/minio@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
-        run: bash scripts/minio_smoke_test.sh
+        run: |
+          docker pull "$MINIO_IMAGE"
+          bash scripts/minio_smoke_test.sh
