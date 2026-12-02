@@ -1,10 +1,19 @@
 # Image Service
 
 [![CI](https://github.com/agusquartz/image_service/actions/workflows/ci.yml/badge.svg)](https://github.com/agusquartz/image_service/actions/workflows/ci.yml)
+[![Latest stable release](https://img.shields.io/github/v/release/agusquartz/image_service?display_name=tag&label=latest%20stable%20release)](https://github.com/agusquartz/image_service/releases/latest)
 [![License](https://img.shields.io/github/license/agusquartz/image_service)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)](https://www.rust-lang.org/)
 
-**A self-hosted, single-tenant image processing and storage service built with Rust and Axum.**
+**Self-hosted image processing and storage for dedicated deployments and multi-tenant applications.**
+
+Run a dedicated instance for one organization, or connect it to a multi-tenant
+ERP that maps each tenant to one or more namespaces. The ERP enforces that
+mapping; Image Service credentials and authorization policies currently apply
+to the whole instance.
+
+Read the [tenant partitioning guide](docs/tenant-partitioning.md) for examples
+and security boundaries.
 
 Image Service validates and decodes uploaded images with defensive limits, then stores WebP within the configured output-size limit. `IMAGE_OUTPUT_WIDTH` and `IMAGE_OUTPUT_HEIGHT` are maximum dimensions, not an exact canvas: an image that fits both is not enlarged or cropped. For example, 1024×576 fits within the default 1024×1024 bounds and keeps its aspect ratio. If either side exceeds its maximum, the image is center-cropped to the configured aspect ratio and resized down only if needed to fit the bounds. A static WebP that already fits the dimensions and byte limit and needs no orientation transform is preserved as-is.
 
@@ -156,6 +165,7 @@ The version currently on `main` is used in production by two companies running a
 - Configurable decoder width, height, and allocation defaults with weighted processing-memory admission.
 - Limited concurrent image-processing jobs.
 - Optional authenticated storage usage reporting with a durable SQLite catalog; service mutations are reflected promptly and full inventory runs periodically.
+- Optional authenticated resource GET counts, separated into full, Range, and conditional responses; counts are batched in the storage catalog and explicitly approximate.
 - Automatic background verification and policy-based image maintenance, with conditional writes that protect newer uploads.
 - Resource-based image organization.
 - Configurable maximum slot number for new images (5 by default; valid range 1..=255).
@@ -231,15 +241,18 @@ GET  /api/storage/audits/{audit_id}
 GET  /api/storage/audits/{audit_id}/findings
 ```
 
-Storage usage routes are opt-in through `IMAGE_STORAGE_USAGE_ENABLED=true` and
-always require the configured API key, independently of image read
-authentication. See [HTTP API](docs/api.md#storage-usage-reporting).
+Storage usage and view-count routes are opt-in through
+`IMAGE_STORAGE_USAGE_ENABLED=true` and always require the configured API key,
+independently of image read authentication. The shared view-count endpoint is
+processor-scoped so future video and XML services can report into the same
+storage dashboard; image is currently the only active producer. See [HTTP API](docs/api.md#storage-usage-reporting).
 
 Example:
 
 ```text
 POST /api/images/products/845/1
 GET  /api/images/products/845/1
+GET  /api/storage/views?processor=image&namespace=products&resource_id=845&slot=1
 ```
 
 See the [HTTP API documentation](docs/api.md) for request, response, validation, and error details.
@@ -444,6 +457,7 @@ See [Configuration](docs/configuration.md).
 - [Client Examples](docs/clients.md) — cURL, JavaScript Fetch, Java, Python, and Rust.
 - [Security](docs/security.md) — current safeguards, trust boundaries, and production security considerations.
 - [Deployment](docs/deployment.md) — running from source, release builds, storage configuration, and production deployment guidance.
+- [Tenant Partitioning](docs/tenant-partitioning.md) — using one customer-dedicated instance behind a multi-tenant ERP, namespace examples, and security boundaries.
 - [Performance Benchmarks](bench/README.md) — how to run the local and capacity benchmark harnesses, interpret results, and review exploratory measurements.
 - [Roadmap](ROADMAP.md) — storage evolution, processing profiles, configuration, observability, and future architecture.
 

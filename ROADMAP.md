@@ -42,6 +42,7 @@ HTTP resource listing          yes
 HTTP image deletion            yes
 HTTP image information         yes
 Storage usage reporting        yes (opt-in; persistent inventory and authenticated aggregate queries)
+Resource read counts           yes (opt-in; shared processor-scoped catalog/API; image is the current producer)
 Storage policy audit           yes (opt-in; durable read-only image checks against captured inventory and policy)
 Presigned read URLs            yes (backend capability required)
 Cache validators               yes
@@ -125,7 +126,10 @@ Separate in-process read/write fixed-window rate limits default to 600 and 60 re
 When `IMAGE_STORAGE_USAGE_ENABLED=true`, the in-process durable scheduler runs
 periodic OpenDAL inventory scans during configured idle periods and exposes
 authenticated aggregate queries for all valid image WebP slots, optionally
-filtered to a namespace, resource, or slot. A separate SQLite/WAL catalog
+filtered to a namespace, resource, or slot. The same catalog also stores
+authenticated full GET, Range GET, and conditional GET response counts, excluding
+HEAD. Counts are approximate, batched, and reset by DELETE; details and loss
+limits are documented in the API guide. A separate SQLite/WAL catalog
 serves queries without listing the storage backend per request. Scans are
 batched and only a fully completed scan replaces the previous snapshot;
 failures leave the prior snapshot queryable. The API reports scan status and

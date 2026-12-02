@@ -7,8 +7,8 @@ use crate::resumable_uploads::{
 };
 #[cfg(feature = "images")]
 use crate::storage_usage::{
-    get_policy_audit, get_policy_audit_findings, get_usage, request_reconciliation,
-    start_policy_audit,
+    get_policy_audit, get_policy_audit_findings, get_usage, get_view_counts,
+    request_reconciliation, start_policy_audit,
 };
 #[cfg(feature = "images")]
 use crate::{
@@ -121,6 +121,7 @@ pub fn build_router(state: AppState) -> Router {
         if state.storage_usage_enabled {
             router = router
                 .route("/api/storage/usage", get(get_usage))
+                .route("/api/storage/views", get(get_view_counts))
                 .route("/api/storage/reconcile", post(request_reconciliation))
                 .route("/api/storage/audits", post(start_policy_audit))
                 .route("/api/storage/audits/{audit_id}", get(get_policy_audit))
