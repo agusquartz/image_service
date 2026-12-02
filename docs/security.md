@@ -14,6 +14,7 @@ The service includes several defensive measures:
 - Optional namespace-specific input/output byte and output-dimension limits through validated processing profiles; unspecified profile fields inherit global limits.
 - MIME-to-format verification.
 - Configurable maximum decode dimension and per-image decoder allocation limits, with defaults of 12,000 pixels and 256 MiB.
+- Configurable upload and processing admission budgets, checked memory estimates, and representational bounds from platform numeric types and Tokio semaphore capacity. There are no arbitrary project-defined file, dimension, or memory-budget ceilings. These mechanisms do not detect host or cgroup RAM and are not exact RSS caps.
 - A configurable weighted processing-memory admission budget; operators must tune it with decode/output dimensions and concurrency for the container's memory limit.
 - Restricted namespace characters.
 - Restricted resource-ID characters.
@@ -27,6 +28,13 @@ The service includes several defensive measures:
 - Per-source-IP read/write rate limits with a `429` response and `Retry-After`.
 - Server-generated request IDs and structured JSON request logs.
 - An optional Prometheus metrics endpoint protected by the API key by default.
+
+CI validates the Rust dependency graph with `cargo-deny`, scans the built runtime
+image for fixed Critical and High vulnerabilities with Trivy, and stores an
+SPDX JSON SBOM for that exact image as a temporary Actions artifact. Workflow
+actions are pinned to commit SHAs and Dependabot checks Cargo and Actions updates
+weekly. Details, limits, and exception handling are in the repository
+[Security Policy](../SECURITY.md#automated-supply-chain-checks).
 
 ## Deployment Isolation
 

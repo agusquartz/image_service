@@ -60,6 +60,8 @@ Atomic filesystem writes       yes
 
 WebP reduction                 yes (valid WebP inputs within both maximum output dimensions and byte limit pass through without lossy re-encoding; all inputs are still fully decoded/validated)
 Configurable image limits      yes (input/output bytes, output width/height)
+Resource safety checks         yes (configuration-sized admission budgets, checked estimates/arithmetic, platform and semaphore bounds; no arbitrary project ceiling)
+Supply-chain checks            yes (cargo-deny, container scan, runtime SPDX SBOM artifact, SHA-pinned Actions, weekly Dependabot)
 Read/write authentication      yes (both private by default; API key required at startup)
 Read/write rate limits        yes (per socket IP, configurable fixed windows)
 Observability                 yes (JSON tracing logs, request IDs, optional Prometheus metrics)
@@ -221,7 +223,7 @@ should not be introduced unless OpenDAL cannot provide a required capability.
 
 ### Processing Policy Beyond Global Output Settings
 
-Global input/output byte limits, maximum output width/height, decoder dimension/allocation limits, and weighted processing-memory admission are runtime-configurable. Their defaults preserve the previous safeguards: 12,000 pixels, 256 MiB per decoder allocation, and a 1,056 MiB processing budget for two concurrent maximum-size 1024×1024 outputs. Images inside both output bounds keep their dimensions; when either bound is exceeded, the service center-crops to the configured aspect ratio and downscales only if needed to fit. If the byte limit cannot be met, output dimensions are further reduced while preserving the cropped aspect ratio. Supported image formats remain compile-time selected.
+Global input/output byte limits, maximum output width/height, decoder dimension/allocation limits, and weighted processing-memory admission are runtime-configurable. There are no arbitrary project-defined ceilings; checked arithmetic, platform numeric types, and Tokio's semaphore capacity bound representable configurations. The defaults remain 12,000 pixels, 256 MiB per decoder allocation, and a 1,056 MiB processing budget for two concurrent maximum-size 1024×1024 outputs. These settings do not detect host/cgroup memory, so operators must align them with actual hardware and retain RSS headroom. Images inside both output bounds keep their dimensions; when either bound is exceeded, the service center-crops to the configured aspect ratio and downscales only if needed to fit. If the byte limit cannot be met, output dimensions are further reduced while preserving the cropped aspect ratio. Supported image formats remain compile-time selected.
 
 For example:
 
