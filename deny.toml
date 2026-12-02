@@ -3,7 +3,6 @@ all-features = true
 
 [advisories]
 version = 2
-vulnerability = "deny"
 ignore = []
 yanked = "deny"
 unmaintained = "workspace"
@@ -11,6 +10,7 @@ unmaintained = "workspace"
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 
 [licenses]
@@ -31,6 +31,9 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.8
+
+[licenses.private]
+ignore = true
 
 [sources]
 unknown-registry = "deny"
