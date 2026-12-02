@@ -754,7 +754,7 @@ assert payload["width"] == 16 and payload["height"] == 16, payload
 assert payload["size_bytes"] <= 25600, payload
 PY
         expect_status 413 "$tmp_dir/avatar-input-inherits-global-limit" \
-            --request POST --form "image=@$image_file" -H "Authorization: Bearer $api_key" "$base_url/api/images/avatars/profile-smoke/2"
+            --request POST --form "image=@$upload_file" -H "Authorization: Bearer $api_key" "$base_url/api/images/avatars/profile-smoke/2"
 
         local fallback_route="$base_url/api/images/misc/profile-smoke/1"
         expect_status 201 "$tmp_dir/default-profile-upload" \
