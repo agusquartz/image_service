@@ -11,8 +11,10 @@ mod transfers;
 
 pub use observability::RateLimitConfig;
 use parsing::{parse_bool_env, parse_bounded_u32, parse_bounded_u64, parse_bounded_usize};
-#[cfg(feature = "images")]
+#[cfg(feature = "image-api")]
 pub(crate) use processing::estimate_processing_memory_bytes;
+#[cfg(feature = "workers")]
+pub(crate) use processing::max_configured_output_bytes;
 pub(crate) use processing::{
     ProcessingPolicy, ProcessingProfile, max_configured_input_bytes, resolve_processing_policy,
 };
@@ -144,6 +146,25 @@ pub struct AppConfig {
 
     /// Interval between full storage inventory reconciliations.
     pub storage_inventory_interval_seconds: u64,
+
+    /// Enable authenticated worker polling for durable image jobs.
+    pub workers_enabled: bool,
+
+    /// Shared bearer token for Core-to-worker control endpoints.
+    #[cfg(feature = "workers")]
+    pub worker_auth_token: Option<String>,
+
+    /// Optional local Unix-domain socket for worker control traffic.
+    #[cfg(feature = "workers")]
+    pub worker_socket_path: Option<PathBuf>,
+
+    /// Maximum time a durable job may wait for an assigned worker result.
+    #[cfg(feature = "workers")]
+    pub worker_assignment_timeout_seconds: u64,
+
+    /// Maximum queued worker assignments held in Core memory.
+    #[cfg(feature = "workers")]
+    pub worker_pending_capacity: usize,
 
     /// Maximum uploaded image payload size, in bytes.
     pub max_source_bytes: usize,
@@ -280,6 +301,15 @@ impl AppConfig {
             storage_usage_enabled: jobs.storage_usage_enabled,
             storage_catalog_path: jobs.storage_catalog_path,
             storage_inventory_interval_seconds: jobs.storage_inventory_interval_seconds,
+            workers_enabled: jobs.workers_enabled,
+            #[cfg(feature = "workers")]
+            worker_auth_token: jobs.worker_auth_token,
+            #[cfg(feature = "workers")]
+            worker_socket_path: jobs.worker_socket_path,
+            #[cfg(feature = "workers")]
+            worker_assignment_timeout_seconds: jobs.worker_assignment_timeout_seconds,
+            #[cfg(feature = "workers")]
+            worker_pending_capacity: jobs.worker_pending_capacity,
             max_source_bytes: processing.max_source_bytes,
             max_output_bytes: processing.max_output_bytes,
             output_width: processing.output_width,

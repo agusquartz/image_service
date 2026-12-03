@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, io::Cursor, time::Duration};
 use super::{
     dtos::{ImageInfoResponse, ImageListResponse, ImageSummary, PresignResponse, UploadResponse},
     model::{ImageKey, IncomingImage},
-    reduction::reduce_to_webp,
+    reduction::{DurableJobContext, ReducedImage, image_output_matches_policy, reduce_to_webp},
     store::{ImageOperationToken, StoredMetadata},
 };
 
@@ -27,15 +27,47 @@ pub(crate) async fn upload(
     operation: ImageOperationToken,
 ) -> Result<(UploadResponse, bool), ApiError> {
     let policy = state.processing_policy_for(&key.namespace);
-    let webp = reduce_to_webp(
+    let output_stage_key = format!(
+        "__image_worker_results/sync/{}/output.webp",
+        uuid::Uuid::new_v4()
+    );
+    let reduced = reduce_to_webp(
         state,
-        state.image_processor.clone(),
-        state.image_jobs.clone(),
         incoming,
         admission,
         &policy,
+        DurableJobContext {
+            job_id: &format!("sync-{}", uuid::Uuid::new_v4()),
+            generation: 1,
+            output_stage_key: &output_stage_key,
+        },
     )
     .await?;
+    let local_output: Option<processor_contract::ProcessingOutput> = match &reduced {
+        #[cfg(feature = "image-inprocess")]
+        ReducedImage::Local(output) => Some(output.clone()),
+        #[cfg(feature = "workers")]
+        ReducedImage::Worker(output) => {
+            let output_size = output.reference.size_bytes.unwrap_or_default();
+            if !image_output_matches_policy(
+                &output.media_type,
+                &output.metadata,
+                output_size,
+                policy.max_output_bytes,
+                policy.output_width,
+                policy.output_height,
+            ) {
+                let _ = state
+                    .store
+                    .delete_worker_result_staging(&output_stage_key)
+                    .await;
+                return Err(ApiError::UnprocessableEntity(
+                    "Worker output violates the image processing policy".into(),
+                ));
+            }
+            None
+        }
+    };
     let target_lock = state.async_resource_lock(&key.namespace, &key.resource_id);
     let _target_guard = target_lock.lock().await;
     crate::image_jobs::cancel_target_for_sync_mutation(state, key).await?;
@@ -45,17 +77,57 @@ pub(crate) async fn upload(
         if replace_existing { "PUT" } else { "POST" },
     )
     .await?;
-    let write_result = if replace_existing {
-        state
-            .store
-            .write_with_token(key, webp.clone(), state.max_slots, &operation)
-            .await
+    let write_result = if let Some(webp) = local_output.as_ref() {
+        if !image_output_matches_policy(
+            &webp.media_type,
+            &webp.metadata,
+            webp.bytes.len() as u64,
+            policy.max_output_bytes,
+            policy.output_width,
+            policy.output_height,
+        ) {
+            return Err(ApiError::UnprocessableEntity(
+                "Local processor output violates the image policy".into(),
+            ));
+        }
+        if replace_existing {
+            state
+                .store
+                .write_with_token(key, webp.bytes.clone(), state.max_slots, &operation)
+                .await
+        } else {
+            state
+                .store
+                .create_with_token(key, webp.bytes.clone(), state.max_slots, &operation)
+                .await
+                .map(|metadata| (true, metadata))
+        }
     } else {
         state
             .store
-            .create_with_token(key, webp.clone(), state.max_slots, &operation)
+            .copy_worker_result_to_image(
+                &output_stage_key,
+                key,
+                replace_existing,
+                state.max_slots,
+                &operation,
+            )
             .await
-            .map(|metadata| (true, metadata))
+            .and_then(|(was_created, metadata)| {
+                let expected_size = match &reduced {
+                    #[cfg(feature = "workers")]
+                    ReducedImage::Worker(output) => output.reference.size_bytes,
+                    #[cfg(feature = "image-inprocess")]
+                    ReducedImage::Local(output) => Some(output.bytes.len() as u64),
+                };
+                if expected_size != Some(metadata.content_length) {
+                    Err(ApiError::Storage(
+                        "Storage copy returned an unexpected image size".into(),
+                    ))
+                } else {
+                    Ok((was_created, metadata))
+                }
+            })
     };
     let (was_created, written_metadata) = match write_result {
         Ok(result) => result,
@@ -69,6 +141,10 @@ pub(crate) async fn upload(
                 Some(key.slot),
             )
             .await;
+            let _ = state
+                .store
+                .delete_worker_result_staging(&output_stage_key)
+                .await;
             return Err(error);
         }
     };
@@ -82,6 +158,17 @@ pub(crate) async fn upload(
         Some(&written_metadata),
     )
     .await?;
+
+    if local_output.is_none() {
+        state
+            .store
+            .verify_and_delete_worker_result_staging(
+                &output_stage_key,
+                key,
+                written_metadata.content_length,
+            )
+            .await?;
+    }
 
     let relative = relative_image_url(key);
 
@@ -97,7 +184,7 @@ pub(crate) async fn upload(
 
             url,
 
-            size_bytes: webp.len(),
+            size_bytes: written_metadata.content_length as usize,
         },
         was_created,
     ))

@@ -1,7 +1,7 @@
 # Background Jobs
 
 This guide describes the durable, internal job scheduler currently used by
-Image Service. It is intended for contributors and operators who need to know
+the file infrastructure Core. It is intended for contributors and operators who need to know
 what work can run in the background, what starts it, and how it behaves during
 traffic, errors, and shutdown.
 
@@ -15,17 +15,19 @@ design: do not share the SQLite database between service replicas or put its
 WAL files on NFS/SMB.
 
 The scheduler runs internal system jobs and one narrow user-facing job type:
-asynchronous image processing. It has no public generic job API, no endpoint
-for listing or cancelling arbitrary jobs, and no remote worker execution. The
-`worker-protocol` feature contains DTOs only. Existing `/api/images/...`
-routes remain synchronous; the explicit `/api/image-jobs/...` routes stage an
-upload and return a durable job ID. A narrow status endpoint exposes only
-those image-processing jobs.
+asynchronous image processing. It has no public generic job API or endpoint
+for listing or cancelling arbitrary jobs. Existing `/api/images/...` routes
+remain synchronous; the explicit `/api/image-jobs/...` routes stage an upload
+and return a durable job ID. A narrow status endpoint exposes only those
+image-processing jobs. With the optional `workers` Cargo feature and
+`IMAGE_WORKERS_ENABLED=true`, Core can dispatch this durable image queue to
+separate `image-worker` processes over authenticated HTTP polling.
 
 `image.processing` is registered whenever image support is compiled. When
 `IMAGE_STORAGE_USAGE_ENABLED=true`, five additional queue names are registered:
 `storage.catalog`, `storage.inventory`, `storage.verify`,
-`storage.maintenance`, and `storage.audit`. All queues share the scheduler's
+`storage.maintenance`, and `storage.audit`. Image builds also register the
+`image.publication` queue for final storage copy and staging cleanup. All queues share the scheduler's
 persistent jobs database and bounded dispatcher; queues are logical partitions,
 not separate processes or dedicated threads.
 
@@ -36,6 +38,8 @@ not separate processes or dedicated threads.
 | Queue | Example job kind | Who creates work | Purpose |
 | --- | --- | --- | --- |
 | `image.processing` | `image.process.staged` | POST/PUT to `/api/image-jobs/{namespace}/{resource_id}/{slot}`, subject to `IMAGE_WRITE_AUTH` (required by default) | Priority `50`. Reads a durable staged source, applies the captured processing profile, conditionally publishes to the target slot, updates the usage journal when enabled, and removes staging after a terminal job result. This queue may run during foreground traffic, bounded by scheduler concurrency, upload memory admission, and the image-processing semaphore. |
+| `image.publication` | `image.publish.copy_staged_result` | Successful image processing | Priority `20`. Asks the configured storage backend to copy the worker/local output staging object to the canonical image key; checks destination metadata and updates the usage journal. The copy is a separate durable job so it can retry independently. |
+| `image.publication` | `image.publish.verify_and_delete_staging` | Successful publication copy job | Priority `10`, dependent on the copy job. Stats the canonical destination and staging object, verifies their expected byte length, then deletes the private result staging object. Safe to retry if staging was already deleted after a prior successful verification. |
 | `storage.catalog` | `storage.catalog.refresh` | Pending journal recovery on startup or after a storage error | Priority `10`. Re-stat current object/resource state and reconcile catalog entries idempotently. |
 | `storage.inventory` | `storage.inventory.reconcile` | Persisted hourly interval schedule, or authenticated `POST /api/storage/reconcile` | List canonical image-slot objects and publish a complete metadata snapshot; queue verification candidates. Scheduled priority is `-10`; manual priority is `20`. |
 | `storage.verify` | `storage.verify.object` | Catalog recovery, completed inventory, or a maintenance write | Priority `-30`. Skip decoding when size, ETag, and effective policy fingerprint match a prior verification; inspect changed/new images and queue repairable violations. Successful API uploads are recorded as compliant directly from the processor result. |
@@ -53,6 +57,101 @@ immediately on a new database; later automatic runs use
 `IMAGE_STORAGE_INVENTORY_INTERVAL_SECONDS`. The manual reconciliation route
 and the audit creation route enqueue durable jobs; callers do not run the
 worker or manually resume an interrupted job.
+
+### Remote image worker dispatch
+
+The Core remains the owner of durable job identity, status, attempts, retry
+policy, and staged input. The worker does not own a second durable queue. It
+registers its ID and image capability, polls Core, fetches the staged input
+from Core, runs `processor-image`, and writes the WebP output directly to the
+configured storage backend under `__image_worker_results/{job}/{attempt}/`.
+It sends only output metadata back to Core, not the output bytes. Core checks
+the worker token, worker ID, assignment ID, job ID, generation, assigned
+storage key, reported SHA-256 syntax, declared byte length, media type,
+dimensions, and configured output bounds. Core then persists two jobs in the
+`image.publication` queue: one asks OpenDAL/the backend to copy the staged
+object to the canonical image key; the second stats the published object and
+staging object, checks their expected lengths, and deletes staging. The root
+image job stays in `publishing` until both child jobs finish.
+
+For LocalFS, OpenDAL delegates the copy to filesystem operations. For S3 and
+S3-compatible storage, it requests a server-side object copy. The image bytes
+do not pass back through Core for final publication. S3 copy and delete are
+separate operations, so the temporary object remains until the verification
+job succeeds. The verification currently checks object sizes and backend
+operation results; it does not download and independently hash the destination
+bytes. The worker is trusted within the deployment boundary and its SHA-256
+report is validated as metadata, not recomputed by Core.
+
+The worker writes to a per-attempt key, so a retry cannot overwrite another
+attempt's output. The assignment and source buffer are transient in Core while
+a handler is active, but the original upload, output staging object, child job
+rows, and progress checkpoints are durable. If Core exits after a worker has
+written output, the root job can resume publication from its checkpoint without
+processing the image again. If a worker disappears before reporting success,
+the assignment times out and the durable scheduler retries from the original
+staged source. A stale worker result is rejected. Processing may run more than
+once; publication is guarded by the job's target fence and generation. Durable
+storage does not mean exactly-once execution: lease expiry, crashes, and
+retries can re-enter a handler. Every handler must be idempotent or fence and
+deduplicate its external side effects. SQLite and LocalFS/S3 do not share an
+atomic transaction, so reconciliation and operational recovery remain part of
+the consistency model.
+
+Core settings: `IMAGE_WORKERS_ENABLED=true` requires
+`IMAGE_WORKER_AUTH_TOKEN`; assignment timeout defaults to 300 seconds and the
+in-memory pending assignment limit defaults to 64. The assignment timeout also
+bounds a synchronous HTTP request waiting for its worker result; client and
+proxy timeouts should account for that, or use the durable async job endpoint
+when the HTTP request must return before processing finishes. Build Core with
+`--features workers` (or `--features all`) to enable worker dispatch. The worker
+executable requires the same `IMAGE_WORKER_AUTH_TOKEN`, a stable unique
+`IMAGE_WORKER_ID`, and `IMAGE_WORKER_MAX_IN_FLIGHT` (default `1`). Choose one
+Core connection setting:
+
+- Same host: set `IMAGE_WORKER_SOCKET_PATH` on Core and
+  `IMAGE_WORKER_CORE_SOCKET` on the worker to the same Unix socket path. Core
+  creates the socket with owner-only permissions. The worker can reach only
+  the internal worker routes through this socket.
+- Different host: set `IMAGE_WORKER_CORE_URL` on the worker, such as
+  `http://image-core:3000`, and leave `IMAGE_WORKER_SOCKET_PATH` unset on Core.
+  Core's TCP listener must be reachable only by trusted workers or a trusted
+  TLS-terminating proxy. This mode uses a shared bearer token, not mutual TLS.
+
+UDS is the preferred local IPC path: it avoids TCP/IP routing and port exposure
+and uses filesystem permissions as an additional access boundary. It is only
+available to processes on the same host, including containers that share the
+socket directory. TCP remains available for workers on other hosts. Core and
+worker must also have access to the same storage backend: share the same
+LocalFS volume/root, or configure the same S3-compatible bucket and endpoint.
+The worker needs write access to the reserved result prefix; Core needs copy,
+stat, and delete permissions there and write permissions for canonical image
+keys. Prefer limiting a worker's S3 credentials to the result prefix. The
+worker control routes bypass the public per-IP request limiter and rely on the
+worker token plus the selected private transport.
+
+Worker and Core processes handle SIGINT and SIGTERM independently. A worker
+stops polling, finishes its active assignments, then exits. If the platform
+forces it to stop before that drain completes, the Core timeout and durable
+job retry path recover the work. Core shutdown similarly stops accepting
+requests and leaves unfinished durable jobs for lease recovery after restart.
+
+Synchronous `/api/images/...` uploads can also use the worker when the `workers`
+feature and `IMAGE_WORKERS_ENABLED=true` are configured. Core sends the image
+processing request to an eligible worker and awaits its result before writing
+the final object and returning the normal synchronous HTTP response. This
+request-scoped dispatch does not create a durable image-job row: if Core or the
+request disappears before completion, the caller receives an error or a
+connection failure and must decide whether to retry. Durable `/api/image-jobs`
+remains the option when the caller needs accepted work to survive request
+disconnects or Core restarts.
+
+If `image-inprocess` is compiled alongside `workers`, Core uses the in-process
+processor when no compatible worker is registered. In a worker-only build,
+Core has no local fallback and requires `IMAGE_WORKERS_ENABLED=true`; if no
+worker is currently available, synchronous processing returns
+`503 Service Unavailable` (service temporarily unavailable), while durable
+jobs remain in the scheduler and can retry after a worker registers.
 
 ```mermaid
 flowchart LR
@@ -345,9 +444,11 @@ the image inventory handler is registered only when image support and
 Jobs are persisted as `pending`, `running`, `retry_wait`, `succeeded`,
 `failed`, or `cancelled`. Claiming a job increments its attempt count and
 assigns a lease. The default lease is 60 seconds and is refreshed while the
-handler runs. If the process exits or loses the lease, the job becomes
-claimable after the lease expires. A handler that cannot checkpoint after
-losing its lease must discard its late result.
+handler runs. Every claim receives a unique lease-owner token, even when the
+same scheduler lane reclaims it; stale contexts therefore cannot heartbeat,
+checkpoint, or complete the new attempt. If the process exits or loses the
+lease, the job becomes claimable after the lease expires. A handler that cannot
+checkpoint after losing its lease must discard its late result.
 
 Handlers return success or failure, and failures may be marked retryable.
 Retryable failures are scheduled with exponential backoff, beginning at 1
@@ -390,8 +491,10 @@ work and inventory state when the container is removed.
 
 ## Current limits and future work
 
-- Jobs are dispatched in-process by one service instance; there is no external
-  worker transport or cross-instance coordination.
+- Each durable job belongs to one Core instance and its local SQLite/WAL
+  catalog. The optional image-worker transport moves CPU processing to other
+  processes, but does not replicate job state or coordinate multiple Core
+  instances.
 - Persisted jobs whose handler is not registered remain unclaimed; disabling a
   feature does not delete their rows.
 - There is no public generic job listing or cancellation API. Only image-job
@@ -413,13 +516,21 @@ load impact, and shutdown behavior before registration.
 
 ## Code map
 
-- `crates/job-scheduler/src/lib.rs`: SQLite schema, job and schedule APIs,
-  leases, retries, dispatcher gates, cancellation, and runtime shutdown.
+- `crates/job-scheduler/src/lib.rs`: public job types and scheduler API.
+- `crates/job-scheduler/src/store.rs`: SQLite schema, job/schedule persistence,
+  leases, retries, deduplication, and cancellation state.
+- `crates/job-scheduler/src/runtime.rs`: bounded dispatcher, handler execution,
+  retry scheduling, idle/window gates, and runtime shutdown.
 - `crates/file-core/src/lib.rs`: scheduler initialization, handler
   registration, startup, and graceful drain.
 - `crates/file-core/src/state.rs`: scheduler configuration and shared
   activity/readiness state.
-- `crates/file-core/src/storage_usage.rs`: inventory and audit handlers,
-  authenticated API triggers, checkpoints, findings, and catalog persistence.
+- `crates/file-core/src/storage_usage/catalog.rs`: catalog schema, journal,
+  reconciliation state, and persistent usage records.
+- `crates/file-core/src/storage_usage/jobs.rs`: inventory, verification,
+  policy-audit, and maintenance handlers.
+- `crates/file-core/src/storage_usage/api.rs`: authenticated usage and audit
+  endpoints and job triggers.
+- `crates/file-core/src/storage_usage/views.rs`: batched view-count persistence.
 - [Configuration](configuration.md#durable-internal-job-scheduler): runtime
   environment variables and defaults.

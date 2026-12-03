@@ -9,6 +9,7 @@ suffix="$$"
 network="image-service-minio-test-$suffix"
 minio_name="image-service-minio-$suffix"
 service_name="image-service-s3-$suffix"
+writer_pid=""
 access_key="minio-test-user"
 secret_key="minio-test-password-123"
 bucket="image-service-smoke"
@@ -45,6 +46,10 @@ PY
 }
 
 cleanup() {
+    if [[ -n "$writer_pid" ]]; then
+        kill "$writer_pid" >/dev/null 2>&1 || true
+        wait "$writer_pid" >/dev/null 2>&1 || true
+    fi
     docker rm --force --volumes "$service_name" "$minio_name" >/dev/null 2>&1 || true
     docker network rm "$network" >/dev/null 2>&1 || true
     rm -rf "$tmp_dir"
@@ -122,6 +127,7 @@ docker run --detach \
     --env IMAGE_STORAGE_USAGE_ENABLED=true \
     --env IMAGE_BACKGROUND_IDLE_SECONDS=0 \
     --env IMAGE_STORAGE_SCHEME=s3 \
+    --env IMAGE_STORAGE_ROOT= \
     --env IMAGE_STORAGE_BUCKET="$bucket" \
     --env IMAGE_STORAGE_REGION=us-east-1 \
     --env IMAGE_STORAGE_ENDPOINT="http://$minio_name:9000" \
@@ -267,11 +273,12 @@ for attempt in $(seq 1 40); do
     done
     [[ "$snapshot_curl_status" == 0 ]] \
         || fail "concurrent MinIO snapshot GET failed after retries: $(cat "$tmp_dir/snapshot-get-error" 2>/dev/null || true)"
-    [[ "$status" == 200 ]] || fail "concurrent MinIO snapshot GET returned HTTP $status"
+    [[ "$status" == 200 ]] || fail "concurrent MinIO snapshot GET returned HTTP $status: $(cat "$tmp_dir/snapshot-$attempt.body" 2>/dev/null || true)"
 done
 if ! wait "$writer_pid"; then
     fail "concurrent MinIO snapshot writer failed"
 fi
+writer_pid=""
 python3 - "$tmp_dir" <<'PY'
 import hashlib
 import pathlib

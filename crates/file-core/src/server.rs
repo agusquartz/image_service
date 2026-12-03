@@ -1,22 +1,37 @@
 use crate::state::ServiceLifecycle;
 
 use axum::Router;
+#[cfg(all(unix, feature = "workers"))]
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+#[cfg(feature = "workers")]
+use std::path::Path;
 use std::{
     future::{Future, IntoFuture},
     io,
     net::SocketAddr,
     time::Duration,
 };
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::{net::TcpListener, sync::watch, time};
+
+#[cfg(unix)]
+pub struct WorkerSocketServer {
+    pub listener: UnixListener,
+    pub app: Router,
+}
 
 pub async fn serve(
     listener: TcpListener,
+    #[cfg(unix)] worker_socket: Option<WorkerSocketServer>,
     app: Router,
     lifecycle: ServiceLifecycle,
     shutdown_timeout: Duration,
 ) -> io::Result<()> {
     serve_with_signal(
         listener,
+        #[cfg(unix)]
+        worker_socket,
         app,
         lifecycle,
         wait_for_shutdown_signal(),
@@ -27,6 +42,7 @@ pub async fn serve(
 
 async fn serve_with_signal<F>(
     listener: TcpListener,
+    #[cfg(unix)] worker_socket: Option<WorkerSocketServer>,
     app: Router,
     lifecycle: ServiceLifecycle,
     shutdown_signal: F,
@@ -37,16 +53,18 @@ where
 {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut deadline_receiver = shutdown_rx.clone();
+    let tcp_shutdown_rx = shutdown_rx.clone();
+    let signal_shutdown_tx = shutdown_tx.clone();
     let signal_lifecycle = lifecycle.clone();
     let signal_task = tokio::spawn(async move {
         shutdown_signal.await;
         signal_lifecycle.set_ready(false);
         tracing::warn!("shutdown signal received; draining active requests");
-        let _ = shutdown_tx.send(true);
+        let _ = signal_shutdown_tx.send(true);
     });
 
     let graceful_shutdown = async move {
-        let mut receiver = shutdown_rx;
+        let mut receiver = tcp_shutdown_rx;
         while !*receiver.borrow() && receiver.changed().await.is_ok() {}
     };
 
@@ -57,15 +75,54 @@ where
 
     let server = axum::serve(
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        app.clone()
+            .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(graceful_shutdown)
     .into_future();
     tokio::pin!(server);
+
+    #[cfg(unix)]
+    let unix_server = worker_socket.map(|worker_socket| {
+        let mut receiver = shutdown_rx.clone();
+        axum::serve(
+            worker_socket.listener,
+            worker_socket.app.into_make_service(),
+        )
+        .with_graceful_shutdown(async move {
+            while !*receiver.borrow() && receiver.changed().await.is_ok() {}
+        })
+        .into_future()
+    });
+    #[cfg(unix)]
+    let shutdown_for_servers = shutdown_tx.clone();
+    #[cfg(unix)]
+    let server_group = async {
+        if let Some(unix_server) = unix_server {
+            tokio::pin!(unix_server);
+            tokio::select! {
+                result = &mut server => {
+                    let _ = shutdown_for_servers.send(true);
+                    result?;
+                    unix_server.await
+                }
+                result = &mut unix_server => {
+                    let _ = shutdown_for_servers.send(true);
+                    result?;
+                    server.await
+                }
+            }
+        } else {
+            server.await
+        }
+    };
+    #[cfg(not(unix))]
+    let server_group = server;
+    tokio::pin!(server_group);
     tokio::pin!(deadline);
 
     tokio::select! {
-        result = &mut server => {
+        result = &mut server_group => {
             signal_task.abort();
             result
         }
@@ -77,6 +134,30 @@ where
             ))
         }
     }
+}
+
+#[cfg(all(unix, feature = "workers"))]
+pub fn bind_worker_socket(path: &Path) -> io::Result<UnixListener> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => std::fs::remove_file(path)?,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "worker socket path exists and is not a Unix socket",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
 }
 
 async fn wait_for_shutdown_signal() {
@@ -115,6 +196,8 @@ mod tests {
     use super::*;
 
     use axum::routing::get;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
@@ -163,6 +246,8 @@ mod tests {
         let server = tokio::spawn(async move {
             serve_with_signal(
                 listener,
+                #[cfg(unix)]
+                None,
                 app,
                 server_lifecycle,
                 async move {
@@ -205,6 +290,8 @@ mod tests {
         let server = tokio::spawn(async move {
             serve_with_signal(
                 listener,
+                #[cfg(unix)]
+                None,
                 app,
                 server_lifecycle,
                 async move {
@@ -229,5 +316,25 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(!lifecycle.is_ready());
         let _ = time::timeout(Duration::from_millis(250), request_task).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_socket_is_owner_only_and_does_not_replace_regular_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket_path = temp.path().join("worker.sock");
+        let listener = bind_worker_socket(&socket_path).unwrap();
+        let mode = std::fs::metadata(&socket_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        drop(listener);
+
+        let regular_file = temp.path().join("not-a-socket");
+        std::fs::write(&regular_file, b"keep").unwrap();
+        assert!(bind_worker_socket(&regular_file).is_err());
+        assert_eq!(std::fs::read(regular_file).unwrap(), b"keep");
     }
 }

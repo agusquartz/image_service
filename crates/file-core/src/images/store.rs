@@ -269,9 +269,11 @@ impl ImageStore {
                 match self.operator.read_with(&object_key).if_match(etag).await {
                     Ok(buffer) => return Ok((metadata, buffer.to_vec())),
                     Err(error) if error.kind() == ErrorKind::ConditionNotMatch => continue,
-                    Err(error) if error.kind() == ErrorKind::NotFound => {
-                        return Err(ApiError::NotFound("Image not found".to_string()));
-                    }
+                    // Some S3-compatible stores can briefly report not-found
+                    // while an external writer replaces an object. Re-stat on
+                    // the next pass: a persistent deletion becomes a 404 from
+                    // stat, while a replacement gets a fresh ETag snapshot.
+                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
                     Err(error) => return Err(ApiError::Storage(error.to_string())),
                 }
             }
@@ -318,9 +320,9 @@ impl ImageStore {
                 {
                     Ok(reader) => return Ok((metadata, reader)),
                     Err(error) if error.kind() == ErrorKind::ConditionNotMatch => continue,
-                    Err(error) if error.kind() == ErrorKind::NotFound => {
-                        return Err(ApiError::NotFound("Image not found".to_string()));
-                    }
+                    // Re-stat after a transient absence during an external
+                    // replacement; a persistent deletion is returned by stat.
+                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
                     Err(error) => return Err(ApiError::Storage(error.to_string())),
                 }
             }
@@ -545,6 +547,76 @@ impl ImageStore {
         Ok(true)
     }
 
+    /// Publishes a staged processor result only if the image still matches the
+    /// version captured before processing. Object stores can apply the ETag
+    /// condition to the server-side copy; LocalFS checks and copies while
+    /// holding the per-resource operation lock.
+    pub async fn replace_if_unchanged_from_worker_result(
+        &self,
+        key: &ImageKey,
+        expected: &StoredMetadata,
+        staging_key: &str,
+        expected_size: u64,
+    ) -> Result<bool, ApiError> {
+        validate_worker_result_key(staging_key)?;
+        let staged = self.stat_worker_result_staging(staging_key).await?;
+        if staged.content_length != expected_size || expected_size == 0 {
+            return Err(ApiError::Storage(
+                "Staged processor result has an unexpected size".into(),
+            ));
+        }
+        let target_key = image_object_key(key);
+        let capability = self.operator.info().capability();
+        if capability.copy_with_if_match {
+            let Some(etag) = expected.etag.as_deref() else {
+                return Ok(false);
+            };
+            return match self
+                .operator
+                .copy_with(staging_key, &target_key)
+                .if_match(etag)
+                .await
+            {
+                Ok(_) => {
+                    let current = self.stat(key).await?;
+                    if current.content_length != expected_size {
+                        return Err(ApiError::Storage(
+                            "Conditional copy produced an unexpected image size".into(),
+                        ));
+                    }
+                    Ok(true)
+                }
+                Err(error) if error.kind() == ErrorKind::ConditionNotMatch => Ok(false),
+                Err(error) => Err(ApiError::Storage(error.to_string())),
+            };
+        }
+
+        let state = self.operation_lock_for_resource(&key.namespace, &key.resource_id);
+        let _operation_guard = state.lock_owned().await;
+        let current = match self.stat(key).await {
+            Ok(metadata) => metadata,
+            Err(ApiError::NotFound(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if current.content_length != expected.content_length
+            || current.etag != expected.etag
+            || current.last_modified != expected.last_modified
+        {
+            return Ok(false);
+        }
+        self.operator
+            .copy(staging_key, &target_key)
+            .await
+            .map_err(|error| ApiError::Storage(error.to_string()))?;
+        let current = self.stat(key).await?;
+        if current.content_length != expected_size {
+            return Err(ApiError::Storage(
+                "Conditional copy produced an unexpected image size".into(),
+            ));
+        }
+        Ok(true)
+    }
+
     async fn read_object(&self, object_key: &str) -> Result<Vec<u8>, ApiError> {
         match self.operator.read(object_key).await {
             Ok(buffer) => Ok(buffer.to_vec()),
@@ -612,6 +684,135 @@ impl ImageStore {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
             Err(error) => Err(ApiError::Storage(error.to_string())),
         }
+    }
+
+    #[cfg(any(feature = "image-inprocess", test))]
+    pub async fn write_worker_result_staging(
+        &self,
+        staging_key: &str,
+        bytes: Bytes,
+    ) -> Result<StoredMetadata, ApiError> {
+        validate_worker_result_key(staging_key)?;
+        let metadata = self
+            .operator
+            .write(staging_key, bytes)
+            .await
+            .map_err(|error| ApiError::Storage(error.to_string()))?;
+        Ok(stored_metadata_from(metadata))
+    }
+
+    pub async fn stat_worker_result_staging(
+        &self,
+        staging_key: &str,
+    ) -> Result<StoredMetadata, ApiError> {
+        validate_worker_result_key(staging_key)?;
+        let metadata = self.operator.stat(staging_key).await.map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
+                ApiError::NotFound("Worker result staging object not found".to_string())
+            } else {
+                ApiError::Storage(error.to_string())
+            }
+        })?;
+        Ok(stored_metadata_from(metadata))
+    }
+
+    pub async fn copy_worker_result_to_image(
+        &self,
+        staging_key: &str,
+        target: &ImageKey,
+        replace_existing: bool,
+        max_slots: u8,
+        token: &ImageOperationToken,
+    ) -> Result<(bool, StoredMetadata), ApiError> {
+        validate_worker_result_key(staging_key)?;
+        if target.slot > max_slots {
+            return Err(slot_limit_error(target.slot, max_slots));
+        }
+        let _operation_guard = self.lock_current_operation(target, token).await?;
+        let target_key = image_object_key(target);
+        let was_created = match self.operator.stat(&target_key).await {
+            Ok(_) if !replace_existing => {
+                return Err(ApiError::Conflict(
+                    "An image already exists in this slot".to_string(),
+                ));
+            }
+            Ok(_) => false,
+            Err(error) if error.kind() == ErrorKind::NotFound => true,
+            Err(error) => return Err(ApiError::Storage(error.to_string())),
+        };
+        self.operator
+            .copy(staging_key, &target_key)
+            .await
+            .map_err(|error| ApiError::Storage(error.to_string()))?;
+        // Copy results are not required to include the destination size for
+        // every backend. Read destination metadata explicitly for catalog
+        // reconciliation and let the follow-up cleanup job verify it again.
+        self.stat(target)
+            .await
+            .map(|metadata| (was_created, metadata))
+    }
+
+    pub async fn verify_and_delete_worker_result_staging(
+        &self,
+        staging_key: &str,
+        target: &ImageKey,
+        expected_size: u64,
+    ) -> Result<StoredMetadata, ApiError> {
+        validate_worker_result_key(staging_key)?;
+        let target_metadata = self.stat(target).await?;
+        if target_metadata.content_length != expected_size {
+            return Err(ApiError::Storage(
+                "Published image size does not match the staged worker result".to_string(),
+            ));
+        }
+
+        match self.stat_worker_result_staging(staging_key).await {
+            Ok(staging_metadata) if staging_metadata.content_length == expected_size => {
+                self.delete_worker_result_staging(staging_key).await?;
+            }
+            Ok(_) => {
+                return Err(ApiError::Storage(
+                    "Worker result staging size changed before cleanup".to_string(),
+                ));
+            }
+            // A retry after a crash may find that the prior cleanup already
+            // removed staging after verifying the published image.
+            Err(ApiError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(target_metadata)
+    }
+
+    pub async fn delete_worker_result_staging(&self, staging_key: &str) -> Result<(), ApiError> {
+        validate_worker_result_key(staging_key)?;
+        match self.operator.delete(staging_key).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(ApiError::Storage(error.to_string())),
+        }
+    }
+
+    pub async fn list_worker_result_staging(&self) -> Result<Vec<String>, ApiError> {
+        let mut lister = match self
+            .operator
+            .lister_with("__image_worker_results/")
+            .recursive(true)
+            .await
+        {
+            Ok(lister) => lister,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(ApiError::Storage(error.to_string())),
+        };
+        let mut keys = Vec::new();
+        while let Some(entry) = lister.next().await {
+            let entry = entry.map_err(|error| ApiError::Storage(error.to_string()))?;
+            if entry.metadata().mode() == EntryMode::FILE
+                && validate_worker_result_key(entry.path()).is_ok()
+            {
+                keys.push(entry.path().to_string());
+            }
+        }
+        Ok(keys)
     }
 
     pub async fn list_staged_ids(&self) -> Result<Vec<String>, ApiError> {
@@ -798,6 +999,24 @@ fn transfer_staging_object_key(staging_id: &str) -> String {
     format!("__image_transfer/{staging_id}/source")
 }
 
+fn validate_worker_result_key(key: &str) -> Result<(), ApiError> {
+    let Some(relative) = key.strip_prefix("__image_worker_results/") else {
+        return Err(ApiError::BadRequest(
+            "Worker result key is outside private result staging".to_string(),
+        ));
+    };
+    if relative.is_empty()
+        || relative
+            .split('/')
+            .any(|component| component.is_empty() || component == "." || component == "..")
+    {
+        return Err(ApiError::BadRequest(
+            "Worker result key is invalid".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn resumable_session_prefix(session_id: &str) -> String {
     format!("__image_transfer/resumable/{session_id}/")
 }
@@ -906,6 +1125,74 @@ mod tests {
         assert!(store.list_staged_ids().await.unwrap().is_empty());
         store.delete_transfer_staged(&id).await.unwrap();
         assert!(store.read_transfer_staged(&id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn staged_worker_result_is_copied_verified_and_cleaned() {
+        let (_temp_dir, store) = test_store();
+        let key = test_key(1);
+        let stage_key = "__image_worker_results/job-1/1/assignment.webp";
+        let bytes = Bytes::from_static(b"worker output bytes");
+        store
+            .write_worker_result_staging(stage_key, bytes.clone())
+            .await
+            .unwrap();
+
+        let operation = store.begin_operation(&key).await;
+        let (created, copied) = store
+            .copy_worker_result_to_image(stage_key, &key, false, 5, &operation)
+            .await
+            .unwrap();
+        assert!(created);
+        assert_eq!(copied.content_length, bytes.len() as u64);
+        assert_eq!(store.read(&key).await.unwrap(), bytes);
+
+        let verified = store
+            .verify_and_delete_worker_result_staging(stage_key, &key, bytes.len() as u64)
+            .await
+            .unwrap();
+        assert_eq!(verified.content_length, bytes.len() as u64);
+        // A restarted cleanup job may observe that a prior attempt already
+        // verified the destination and removed staging.
+        let retried = store
+            .verify_and_delete_worker_result_staging(stage_key, &key, bytes.len() as u64)
+            .await
+            .unwrap();
+        assert_eq!(retried.content_length, bytes.len() as u64);
+        assert!(matches!(
+            store.stat_worker_result_staging(stage_key).await,
+            Err(ApiError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn worker_result_cleanup_keeps_staging_when_published_size_is_wrong() {
+        let (_temp_dir, store) = test_store();
+        let key = test_key(1);
+        let stage_key = "__image_worker_results/job-2/1/output.webp";
+        store
+            .write_worker_result_staging(stage_key, Bytes::from_static(b"expected"))
+            .await
+            .unwrap();
+        store
+            .write(&key, Bytes::from_static(b"wrong"), 5)
+            .await
+            .unwrap();
+
+        assert!(
+            store
+                .verify_and_delete_worker_result_staging(stage_key, &key, 8)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .stat_worker_result_staging(stage_key)
+                .await
+                .unwrap()
+                .content_length,
+            8
+        );
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ publish = false
 
 license = "Apache-2.0"
 
-description = "A fast, configurable image processing and storage service built with Rust and Axum."
+description = "Self-hosted file infrastructure with configurable storage and processing capabilities."
 
 repository = "https://github.com/agusquartz/image_service"
 readme = "README.md"
@@ -20,14 +20,18 @@ members = [
     "crates/processor-image",
     "crates/worker-protocol",
     "crates/job-scheduler",
+    "crates/worker-runtime",
 ]
 resolver = "2"
 
 [features]
 default = ["images"]
+image-api = ["file-core/image-api"]
+image-inprocess = ["file-core/image-inprocess"]
 images = ["file-core/images"]
 worker-protocol = ["file-core/worker-protocol"]
-all = ["images", "worker-protocol"]
+workers = ["file-core/workers"]
+all = ["images", "worker-protocol", "workers"]
 
 [dependencies]
 file-core = { path = "crates/file-core", default-features = false }

@@ -1,7 +1,14 @@
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::fmt;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// A kind of work a processor can perform.
+///
+/// Capabilities describe dispatch eligibility. Their implementation-specific
+/// settings belong in [`ProcessingRequest::options`], not in this shared API.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Capability {
     Image,
     Video,
@@ -9,26 +16,33 @@ pub enum Capability {
     Blob,
 }
 
+/// Resource bounds that apply across processing capabilities.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ProcessingLimits {
+    /// Maximum size of the artifact a processor may return.
+    pub max_output_bytes: Option<u64>,
+}
+
+/// Input to a processor, independent of any particular file format.
 #[derive(Clone, Debug)]
 pub struct ProcessingRequest {
     pub source: Bytes,
     pub declared_media_type: Option<String>,
-    pub max_output_bytes: usize,
-    pub output_width: u32,
-    pub output_height: u32,
-    /// Maximum decoded source dimension allowed by the service policy.
-    pub max_decode_dimension: u32,
-    /// Maximum allocation allowed to the image decoder.
-    pub max_decode_allocation_bytes: u64,
+    pub limits: ProcessingLimits,
+    /// Opaque, capability-specific options. Each processor validates and
+    /// deserializes only the schema it owns.
+    pub options: Value,
+    /// Time spent waiting for capacity before this processor was invoked.
     pub queue_wait_us: u64,
 }
 
+/// Result returned by a processor. `metadata` is opaque to the Core and is
+/// interpreted by the component that requested this capability.
 #[derive(Clone, Debug)]
 pub struct ProcessingOutput {
     pub bytes: Bytes,
-    pub media_type: &'static str,
-    pub width: u32,
-    pub height: u32,
+    pub media_type: String,
+    pub metadata: Value,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

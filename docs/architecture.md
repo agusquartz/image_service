@@ -33,11 +33,14 @@ crates/
 │   │   └── transfers.rs            # Upload/download admission and timeouts
 │   ├── router.rs
 │   ├── state.rs
-│   └── images/                   # Image API and storage adapters; enabled by `images`
-├── processor-contract/src/       # Processor capability and in-process request/result types
+│   ├── images/                   # Image API and storage adapters; enabled by `images`
+│   ├── worker_dispatch.rs        # Image worker adapter; protocol payloads stay generic
+│   └── storage_usage/            # Catalog, HTTP API, system jobs, view counts, tests
+├── processor-contract/src/       # Generic processor request/result contract
 ├── processor-image/src/          # Decode, bounded resize, WebP encoding
-├── job-scheduler/src/            # SQLite/WAL job catalog, leases, retries, local dispatcher
-└── worker-protocol/src/          # Versioned worker/job/storage-reference DTOs
+├── job-scheduler/src/            # SQLite/WAL store and bounded runtime dispatcher
+├── worker-protocol/src/          # Versioned worker/job/storage-reference DTOs
+└── worker-runtime/src/           # Separate image-worker executable
 ```
 
 The layout follows a simple rule:
@@ -45,6 +48,11 @@ The layout follows a simple rule:
 > HTTP-specific code should remain at the edge of the application. Image processing and storage should not depend on Axum.
 
 ## Cargo Workspace and Features
+
+The architecture in this development branch is an evolution from the
+image-centered `v0.1.0` production baseline, not a claim about what that release
+contains. The motivation and trade-offs are recorded in
+[ADR 0000](adr/0000-file-infrastructure-architecture.md).
 
 The existing root `image_service` binary delegates startup to the generic
 `file-core` crate. The default `images` feature enables the current image routes
@@ -54,17 +62,31 @@ the Core retains HTTP
 admission, the bounded Tokio blocking-pool handoff, storage, and response
 handling.
 
-The root package forwards `images` and `worker-protocol` features to the Core. Supported
-builds are checked in CI:
+The root package forwards image API, in-process processor, protocol, and worker
+features to Core. The `images` feature preserves the original all-in-one build.
+The `workers` feature includes the image API and worker dispatch without linking
+`processor-image`, so the image processor can run in a separate executable.
+Supported builds are checked in CI:
 
 ```text
-default (`images`)                 compatible image service
+default (`images`)                 image API plus in-process image processor
 --no-default-features              core, health/readiness, optional metrics, durable job catalog
 --no-default-features --features worker-protocol
                                    core, durable job catalog, protocol types, no local processor
+--no-default-features --features workers
+                                   image API plus authenticated worker dispatch; no in-process processor
+--no-default-features --features images,workers
+                                   image API, local processor, and worker dispatch with local fallback
 --no-default-features --features all
-                                   image service, durable job catalog, and worker protocol types
+                                   same as images,workers plus explicit protocol feature
 ```
+
+The separate `worker-runtime` package builds `image-worker` and links
+`processor-image`. A worker-only deployment runs `image_service` Core with
+`--no-default-features --features workers` and the separate `image-worker`
+binary. Core must have `IMAGE_WORKERS_ENABLED=true`; it fails startup otherwise
+because this build has no local processor. A build with `images,workers` may
+process locally if no eligible worker is registered.
 
 The `worker-protocol` crate defines versioned registration, job, result, and
 `StorageRef` data types for image, video, document, and blob capabilities. The
@@ -72,27 +94,41 @@ The `worker-protocol` crate defines versioned registration, job, result, and
 in-process dispatcher. When storage usage reporting is enabled, `file-core`
 registers `storage.catalog`, `storage.inventory`, `storage.verify`,
 `storage.maintenance`, and `storage.audit` queues. Image builds also register
-`image.processing` for the explicit asynchronous image-job API. A separate
+`image.processing` for the explicit asynchronous image-job API and
+`image.publication` for durable copy and cleanup jobs. A separate
 SQLite catalog keeps completed inventory, the
 mutation journal, verification state, and audit findings. HTTP mutations update
 usage totals promptly; periodic inventory discovers changes made directly in
 LocalFS or S3. Verification skips decoding when object validators and the
 effective policy fingerprint are unchanged. Repairable violations are
 reprocessed in low-priority jobs with conditional publication and post-write
-verification. Unix socket connections, worker registration, remote dispatch,
-and worker failover remain future work. A no-image build can run the generic
+verification. With the `workers` feature, Core exposes authenticated
+registration, long-poll, staged-input, and result routes for `image-worker`.
+On the same host, it serves only these routes over an owner-only Unix-domain
+socket. For a remote worker, Core can expose the same HTTP routes on its TCP
+listener when no socket path is configured. The separate worker runtime fetches
+input from Core and writes processed output to shared LocalFS/S3-compatible
+storage staging. Core keeps durable job state, then queues one job to copy the
+staged output to its final key and another to verify object sizes and delete
+staging. This keeps image bytes out of Core during final publication. A no-image build can run the generic
 job catalog, but cannot register image storage handlers.
 
-### Current Runtime and Planned Worker Boundary
+### Current Runtime and Optional Worker Dispatch
 
-The running service handles HTTP requests in `file-core`, invokes
-`processor-image` in-process through the `Processor` interface, and persists
-the result through OpenDAL. Tokio's blocking-pool handoff and the image
-processing admission limit bound CPU-heavy synchronous work. Normal
-`/api/images/...` operations remain synchronous. The explicit
+The running service handles HTTP requests in `file-core` and persists results
+through OpenDAL. Depending on Cargo features, image processing runs through the
+in-process `Processor` implementation or the separate `image-worker`. Tokio's
+blocking-pool handoff and image-processing admission limit bound CPU-heavy
+local work. Normal `/api/images/...` operations remain synchronous. With a
+worker configured, Core awaits its result before completing the HTTP response;
+the worker protocol is asynchronous internally, but does not change the
+synchronous HTTP contract. The explicit
 `/api/image-jobs/...` API streams source bytes to private durable staging,
 records a processing job in SQLite/WAL, and returns a job ID; a bounded local
-dispatcher processes it and exposes a narrow job status endpoint.
+dispatcher processes it and exposes a narrow job status endpoint. When the
+`workers` feature and runtime setting are enabled, this durable image queue can
+use a separate worker process. Core can be built with only the worker path, or
+with both paths for local fallback.
 
 The optional `worker-protocol` feature compiles versioned worker DTOs. The
 durable scheduler stores recurring interval definitions and job queue, kind,
@@ -114,13 +150,61 @@ records policy compliance and schedules repairable violations; maintenance
 reprocesses one captured image version and uses conditional writes to avoid
 replacing a newer upload. Usage queries read only the catalog and never list
 storage on the request path. Direct storage edits become visible after
-reconciliation. UDS/gRPC worker registration and remote dispatch remain future
-work. Synchronous and queued image processing both currently use the
-in-process processor.
+reconciliation. Both synchronous `/api/images/...` processing and durable
+`/api/image-jobs/...` processing can dispatch to the separate worker runtime.
+The synchronous handler waits for the worker's result using a request-scoped
+oneshot channel; the durable image-job handler records its progress in the
+SQLite/WAL catalog and retains its retry/recovery behavior. If `image-inprocess`
+was compiled, Core falls back to its local processor when no worker is
+available. A worker-only build has no such fallback and requires a registered
+worker for processing.
+Assignment leases and buffers are transient, while the source, durable job
+identity, attempts, and final publication remain Core-owned. Core retries an
+expired or interrupted assignment from the durable staged source. The local
+transport is HTTP over a Unix-domain socket and relies on filesystem
+permissions plus the worker bearer token. Remote workers can connect over HTTP
+on the Core host and port, intended for a trusted private network or trusted
+TLS proxy; mTLS and cross-Core coordination remain future extensions.
+The Core and worker must share the configured storage backend. The worker writes
+only its per-attempt result under the reserved `__image_worker_results/` prefix;
+Core uses OpenDAL copy/stat/delete operations to publish and clean it. The
+cleanup job checks destination and staging lengths before deletion. Core does
+not reread and rehash the full output, so it trusts the worker process and
+storage credentials inside the deployment boundary.
 
 See [Background Jobs](jobs.md) for the current registered work, scheduling
 gates, persistence and recovery behavior, and guidance for adding internal
 handlers.
+
+### Generic processor contract
+
+`processor-contract` describes work common to file processors: source bytes,
+declared media type, generic output limits, opaque capability options, queue
+wait time, output bytes/media type, and opaque result metadata. It does not
+encode image dimensions, decoder allocation limits, or WebP policy.
+`processor-image` owns and validates its image-specific options through the
+opaque options value. The Core's image adapter translates image policy into
+those options and interprets returned image metadata. Other processors can
+define their own option and metadata schemas without changing the shared
+contract. The worker wire protocol carries the same generic envelope and is
+currently version 4; protocol changes must be versioned and coordinated with
+worker deployments. The in-process contract still carries a materialized
+`Bytes` input. This is a simple fit for the current bounded image workload, but
+it is not a streaming execution contract for very large files: the complete
+compressed source must be resident in memory when the processor is called, in
+addition to decoder and output memory. Keep this path for bounded, smaller
+inputs with configurable input and concurrency limits. Do not replace it with a
+stream-only contract prematurely; image decoders may still need substantial
+decoded-pixel memory.
+
+Before introducing large-file capabilities such as video, add a second,
+format-neutral input form that can refer to a durable staged object and expose
+bounded asynchronous reads to processors. Keep `Bytes` as the convenient path
+for small inputs. The Core should own staging lifetime, recovery, and cleanup;
+the processor should read the staged source incrementally where its codec
+allows it. This avoids forcing every processor to buffer the entire compressed
+file without claiming that decoding itself uses constant memory. Measure both
+compressed-input and decoded-working memory when setting capacity limits.
 
 ---
 

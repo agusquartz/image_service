@@ -3,7 +3,12 @@ use crate::{
     config::ProcessingPolicy,
     error::ApiError,
     images::{
-        ImageKey, IncomingImage, multipart::stage_multipart_image, reduction::reduce_to_webp,
+        ImageKey, IncomingImage,
+        multipart::stage_multipart_image,
+        reduction::{
+            DurableImageOutput, DurableJobContext, image_output_matches_policy,
+            reduce_durable_image,
+        },
         service,
     },
     state::AppState,
@@ -20,10 +25,19 @@ use job_scheduler::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const IMAGE_JOB_QUEUE: &str = "image.processing";
 const IMAGE_JOB_KIND: &str = "image.process.staged";
+const IMAGE_PUBLICATION_QUEUE: &str = "image.publication";
+const IMAGE_COPY_JOB_KIND: &str = "image.publish.copy_staged_result";
+const IMAGE_CLEANUP_JOB_KIND: &str = "image.publish.verify_and_delete_staging";
+const PUBLICATION_POLL_DELAY: Duration = Duration::from_millis(500);
+
+enum ProcessDisposition {
+    Reschedule,
+    Complete(Value),
+}
 
 #[derive(Serialize)]
 struct AcceptedImageJob {
@@ -354,6 +368,10 @@ fn image_job_status(job: &JobRecord) -> String {
             .is_some_and(|error| error.contains("superseded"))
     {
         "superseded".to_string()
+    } else if job.status == JobStatus::Pending
+        && job.progress.get("stage").and_then(Value::as_str) == Some("publishing")
+    {
+        "publishing".to_string()
     } else {
         match job.status {
             JobStatus::Pending => "queued",
@@ -373,6 +391,26 @@ pub(crate) async fn register_jobs(state: &AppState) -> Result<(), String> {
         .register_handler(
             IMAGE_JOB_KIND,
             std::sync::Arc::new(ImageProcessingHandler {
+                state: state.clone(),
+            }),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    state
+        .job_scheduler
+        .register_handler(
+            IMAGE_COPY_JOB_KIND,
+            std::sync::Arc::new(ImageResultCopyHandler {
+                state: state.clone(),
+            }),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    state
+        .job_scheduler
+        .register_handler(
+            IMAGE_CLEANUP_JOB_KIND,
+            std::sync::Arc::new(ImageResultCleanupHandler {
                 state: state.clone(),
             }),
         )
@@ -438,7 +476,10 @@ impl JobHandler for ImageProcessingHandler {
     fn execute<'a>(&'a self, context: JobContext) -> JobFuture<'a> {
         Box::pin(async move {
             match self.process(&context).await {
-                Ok(result) => JobOutcome::Succeeded(result),
+                Ok(ProcessDisposition::Complete(result)) => JobOutcome::Succeeded(result),
+                Ok(ProcessDisposition::Reschedule) => JobOutcome::Reschedule {
+                    delay: PUBLICATION_POLL_DELAY,
+                },
                 Err((message, retryable)) => JobOutcome::Failed { message, retryable },
             }
         })
@@ -458,12 +499,21 @@ impl JobHandler for ImageProcessingHandler {
             {
                 tracing::warn!(job_id=%job.id, error=?error, "could not remove terminal image-job staging object");
             }
+            if let Some(stage_key) = job.progress.get("output_stage_key").and_then(Value::as_str)
+                && let Err(error) = self
+                    .state
+                    .store
+                    .delete_worker_result_staging(stage_key)
+                    .await
+            {
+                tracing::warn!(job_id=%job.id, error=?error, "could not remove terminal image-result staging object");
+            }
         })
     }
 }
 
 impl ImageProcessingHandler {
-    async fn process(&self, context: &JobContext) -> Result<Value, (String, bool)> {
+    async fn process(&self, context: &JobContext) -> Result<ProcessDisposition, (String, bool)> {
         let payload = &context.job.payload;
         let namespace = required_text(payload, "namespace")?;
         let resource_id = required_text(payload, "resource_id")?;
@@ -474,10 +524,6 @@ impl ImageProcessingHandler {
             .ok_or_else(|| ("Invalid image slot in job payload".to_string(), false))?
             as u8;
         let stage_id = required_text(payload, "stage_id")?;
-        let replace_existing = payload
-            .get("replace_existing")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let source_bytes = payload
             .get("source_bytes")
             .and_then(Value::as_u64)
@@ -492,13 +538,25 @@ impl ImageProcessingHandler {
             .map_err(|error| (format!("Invalid policy snapshot: {error}"), false))?;
 
         if job_cancelled(context, &self.state).await? {
-            return Ok(json!({"status":"superseded"}));
+            return Ok(ProcessDisposition::Complete(json!({"status":"superseded"})));
         }
+
+        if context.job.progress.get("stage").and_then(Value::as_str) == Some("publishing")
+            && let Some(output_stage_key) = context
+                .job
+                .progress
+                .get("output_stage_key")
+                .and_then(Value::as_str)
+        {
+            return self
+                .wait_for_publication(context, &key, &policy, output_stage_key)
+                .await;
+        }
+
         let admission = self
             .state
             .admit_upload(policy.max_input_bytes)
             .map_err(|error| (format!("{error:?}"), true))?;
-        let operation = self.state.store.begin_operation(&key).await;
         let source = self
             .state
             .store
@@ -511,61 +569,369 @@ impl ImageProcessingHandler {
                 false,
             ));
         }
+        let output_stage_key = format!(
+            "__image_worker_results/{}/{}/output.webp",
+            context.job.id, context.job.attempts
+        );
+        self.state
+            .store
+            .delete_worker_result_staging(&output_stage_key)
+            .await
+            .map_err(classify_api_error)?;
         context
-            .checkpoint(json!({"stage":"processing","source_bytes":source_bytes}))
+            .checkpoint(json!({
+                "stage":"processing",
+                "source_bytes":source_bytes,
+                "output_stage_key":output_stage_key
+            }))
             .await
             .map_err(|error| (error.to_string(), true))?;
-        let output = reduce_to_webp(
+        let reduced = reduce_durable_image(
             &self.state,
-            self.state.image_processor.clone(),
-            self.state.image_jobs.clone(),
             IncomingImage {
                 bytes: source.into(),
                 mime,
             },
             admission,
             &policy,
+            DurableJobContext {
+                job_id: &context.job.id,
+                generation: u64::from(context.job.attempts),
+                output_stage_key: &output_stage_key,
+            },
         )
         .await
         .map_err(classify_api_error)?;
 
-        let target_lock = self
+        let output_stage_key: String = match reduced {
+            #[cfg(feature = "workers")]
+            DurableImageOutput::Worker(output) => {
+                let output_size = output.reference.size_bytes.unwrap_or_default();
+                if !image_output_matches_policy(
+                    &output.media_type,
+                    &output.metadata,
+                    output_size,
+                    policy.max_output_bytes,
+                    policy.output_width,
+                    policy.output_height,
+                ) {
+                    return Err((
+                        "Worker output violates the image processing policy".into(),
+                        false,
+                    ));
+                }
+                let staged = self
+                    .state
+                    .store
+                    .stat_worker_result_staging(&output.reference.key)
+                    .await
+                    .map_err(classify_api_error)?;
+                if Some(staged.content_length) != output.reference.size_bytes {
+                    return Err((
+                        "Worker result staging size does not match its report".into(),
+                        false,
+                    ));
+                }
+                output.reference.key
+            }
+            #[cfg(feature = "image-inprocess")]
+            DurableImageOutput::Local(output) => {
+                if !image_output_matches_policy(
+                    &output.media_type,
+                    &output.metadata,
+                    output.bytes.len() as u64,
+                    policy.max_output_bytes,
+                    policy.output_width,
+                    policy.output_height,
+                ) {
+                    return Err((
+                        "Local image output violates the configured image policy".into(),
+                        false,
+                    ));
+                }
+                self.state
+                    .store
+                    .write_worker_result_staging(&output_stage_key, output.bytes)
+                    .await
+                    .map_err(classify_api_error)?;
+                output_stage_key
+            }
+        };
+        let staged = self
             .state
-            .async_resource_lock(&key.namespace, &key.resource_id);
-        let _target_guard = target_lock.lock().await;
-        if job_cancelled(context, &self.state).await? {
-            return Ok(json!({"status":"superseded"}));
+            .store
+            .stat_worker_result_staging(&output_stage_key)
+            .await
+            .map_err(classify_api_error)?;
+        if staged.content_length == 0 || staged.content_length > policy.max_output_bytes as u64 {
+            return Err((
+                "Staged image output violates the configured byte limit".into(),
+                false,
+            ));
         }
         context
-            .checkpoint(json!({"stage":"publishing","output_bytes":output.len()}))
+            .checkpoint(json!({
+                "stage":"publishing",
+                "output_stage_key":output_stage_key,
+                "output_bytes":staged.content_length
+            }))
             .await
             .map_err(|error| (error.to_string(), true))?;
-        let mutation_id = crate::storage_usage::begin_http_mutation(
-            &self.state,
-            &key,
-            if replace_existing { "PUT" } else { "POST" },
-        )
-        .await
-        .map_err(classify_api_error)?;
-        let write_result = if replace_existing {
-            self.state
-                .store
-                .write_with_token(&key, output.clone(), self.state.max_slots, &operation)
-                .await
-        } else {
-            self.state
-                .store
-                .create_with_token(&key, output.clone(), self.state.max_slots, &operation)
-                .await
-                .map(|metadata| (true, metadata))
+        self.wait_for_publication(context, &key, &policy, &output_stage_key)
+            .await
+    }
+
+    async fn wait_for_publication(
+        &self,
+        context: &JobContext,
+        key: &ImageKey,
+        policy: &ProcessingPolicy,
+        output_stage_key: &str,
+    ) -> Result<ProcessDisposition, (String, bool)> {
+        let dedupe_key = format!("image-publish-copy:{}", context.job.id);
+        let jobs = self.state.job_scheduler.store();
+        let copy_job = match jobs
+            .get_by_dedupe_key(dedupe_key.clone())
+            .await
+            .map_err(|error| (error.to_string(), true))?
+        {
+            Some(job) => job,
+            None => {
+                let output_size = self
+                    .state
+                    .store
+                    .stat_worker_result_staging(output_stage_key)
+                    .await
+                    .map_err(classify_api_error)?
+                    .content_length;
+                let mut copy = NewJob::system(
+                    IMAGE_PUBLICATION_QUEUE,
+                    IMAGE_COPY_JOB_KIND,
+                    json!({
+                        "root_job_id":context.job.id,
+                        "stage_key":output_stage_key,
+                        "namespace":key.namespace,
+                        "resource_id":key.resource_id,
+                        "slot":key.slot,
+                        "replace_existing":context.job.payload.get("replace_existing").and_then(Value::as_bool).unwrap_or(false),
+                        "expected_size":output_size,
+                        "policy":policy,
+                    }),
+                );
+                copy.dedupe_key = Some(dedupe_key.clone());
+                copy.priority = 20;
+                copy.max_attempts = 20;
+                let id = jobs
+                    .enqueue(copy)
+                    .await
+                    .map_err(|error| (error.to_string(), true))?;
+                jobs.get(id)
+                    .await
+                    .map_err(|error| (error.to_string(), true))?
+                    .ok_or_else(|| {
+                        (
+                            "Publication copy job disappeared after enqueue".into(),
+                            true,
+                        )
+                    })?
+            }
         };
-        let (_, metadata) = match write_result {
-            Ok(result) => result,
+
+        context
+            .checkpoint(json!({
+                "stage":"publishing",
+                "output_stage_key":output_stage_key,
+                "copy_job_id":copy_job.id,
+                "output_bytes":copy_job.payload.get("expected_size").and_then(Value::as_u64)
+            }))
+            .await
+            .map_err(|error| (error.to_string(), true))?;
+
+        match copy_job.status {
+            JobStatus::Pending | JobStatus::Running | JobStatus::RetryWait => {
+                return Ok(ProcessDisposition::Reschedule);
+            }
+            JobStatus::Failed | JobStatus::Cancelled => {
+                return Err((
+                    copy_job
+                        .last_error
+                        .unwrap_or_else(|| "Image publication copy failed".into()),
+                    false,
+                ));
+            }
+            JobStatus::Succeeded => {}
+        }
+        let cleanup_job_id = copy_job
+            .result
+            .as_ref()
+            .and_then(|result| result.get("cleanup_job_id"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                (
+                    "Publication copy completed without a cleanup job".into(),
+                    true,
+                )
+            })?;
+        let cleanup_job = jobs
+            .get(cleanup_job_id.to_string())
+            .await
+            .map_err(|error| (error.to_string(), true))?
+            .ok_or_else(|| ("Publication cleanup job disappeared".into(), true))?;
+        match cleanup_job.status {
+            JobStatus::Pending | JobStatus::Running | JobStatus::RetryWait => {
+                return Ok(ProcessDisposition::Reschedule);
+            }
+            JobStatus::Failed | JobStatus::Cancelled => {
+                return Err((
+                    cleanup_job
+                        .last_error
+                        .unwrap_or_else(|| "Image publication cleanup failed".into()),
+                    false,
+                ));
+            }
+            JobStatus::Succeeded => {}
+        }
+
+        let relative = service::relative_image_url(key);
+        Ok(ProcessDisposition::Complete(json!({
+            "status":"succeeded",
+            "image_url":service::public_image_url(&self.state,&relative),
+            "size_bytes":copy_job.payload.get("expected_size").and_then(Value::as_u64),
+            "namespace":key.namespace,
+            "resource_id":key.resource_id,
+            "slot":key.slot
+        })))
+    }
+}
+
+struct ImageResultCopyHandler {
+    state: AppState,
+}
+
+impl JobHandler for ImageResultCopyHandler {
+    fn execute<'a>(&'a self, context: JobContext) -> JobFuture<'a> {
+        Box::pin(async move {
+            match self.copy_and_enqueue_cleanup(&context).await {
+                Ok(result) => JobOutcome::Succeeded(result),
+                Err((message, retryable)) => JobOutcome::Failed { message, retryable },
+            }
+        })
+    }
+
+    fn run_during_foreground_activity(&self) -> bool {
+        true
+    }
+}
+
+impl ImageResultCopyHandler {
+    async fn copy_and_enqueue_cleanup(
+        &self,
+        context: &JobContext,
+    ) -> Result<Value, (String, bool)> {
+        let payload = &context.job.payload;
+        let root_job_id = required_text(payload, "root_job_id")?;
+        let root = self
+            .state
+            .job_scheduler
+            .store()
+            .get(root_job_id.clone())
+            .await
+            .map_err(|error| (error.to_string(), true))?
+            .ok_or_else(|| ("Parent image job no longer exists".into(), false))?;
+        if matches!(root.status, JobStatus::Cancelled | JobStatus::Failed) {
+            return Err(("Parent image job was cancelled or failed".into(), false));
+        }
+        let stage_key = required_text(payload, "stage_key")?;
+        let namespace = required_text(payload, "namespace")?;
+        let resource_id = required_text(payload, "resource_id")?;
+        let slot = payload
+            .get("slot")
+            .and_then(Value::as_u64)
+            .filter(|slot| (1..=u8::MAX as u64).contains(slot))
+            .ok_or_else(|| ("Invalid target slot in image publication job".into(), false))?
+            as u8;
+        let replace_existing = payload
+            .get("replace_existing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let expected_size = payload
+            .get("expected_size")
+            .and_then(Value::as_u64)
+            .filter(|size| *size > 0)
+            .ok_or_else(|| {
+                (
+                    "Invalid staged output size in publication job".into(),
+                    false,
+                )
+            })?;
+        let policy: ProcessingPolicy = serde_json::from_value(
+            payload
+                .get("policy")
+                .cloned()
+                .ok_or_else(|| ("Missing processing policy in publication job".into(), false))?,
+        )
+        .map_err(|error| (format!("Invalid publication policy: {error}"), false))?;
+        if expected_size > policy.max_output_bytes as u64 {
+            return Err(("Staged image output exceeds its saved policy".into(), false));
+        }
+        let key = ImageKey::new(namespace, resource_id, slot)
+            .map_err(|error| (format!("{error:?}"), false))?;
+        let resource_lock = self
+            .state
+            .async_resource_lock(&key.namespace, &key.resource_id);
+        let _resource_guard = resource_lock.lock().await;
+        let root = self
+            .state
+            .job_scheduler
+            .store()
+            .get(root_job_id.clone())
+            .await
+            .map_err(|error| (error.to_string(), true))?
+            .ok_or_else(|| ("Parent image job no longer exists".into(), false))?;
+        if root.status == JobStatus::Cancelled || root.cancel_requested {
+            return Err((
+                "Parent image job was superseded before publication".into(),
+                false,
+            ));
+        }
+        let operation = self.state.store.begin_operation(&key).await;
+        let method = if replace_existing { "PUT" } else { "POST" };
+        let mutation_id = crate::storage_usage::begin_http_mutation(&self.state, &key, method)
+            .await
+            .map_err(classify_api_error)?;
+        let metadata = match self
+            .state
+            .store
+            .copy_worker_result_to_image(
+                &stage_key,
+                &key,
+                replace_existing,
+                self.state.max_slots,
+                &operation,
+            )
+            .await
+        {
+            Ok((_, metadata)) if metadata.content_length == expected_size => metadata,
+            Ok(_) => {
+                crate::storage_usage::queue_mutation_recovery(
+                    &self.state,
+                    mutation_id,
+                    method,
+                    &key.namespace,
+                    &key.resource_id,
+                    Some(key.slot),
+                )
+                .await;
+                return Err((
+                    "Storage copy returned an unexpected image size".into(),
+                    false,
+                ));
+            }
             Err(error) => {
                 crate::storage_usage::queue_mutation_recovery(
                     &self.state,
                     mutation_id,
-                    if replace_existing { "PUT" } else { "POST" },
+                    method,
                     &key.namespace,
                     &key.resource_id,
                     Some(key.slot),
@@ -586,15 +952,88 @@ impl ImageProcessingHandler {
         .await
         .map_err(classify_api_error)?;
 
-        let relative = service::relative_image_url(&key);
-        Ok(json!({
-            "status":"succeeded",
-            "image_url":service::public_image_url(&self.state,&relative),
-            "size_bytes":output.len(),
-            "namespace":key.namespace,
-            "resource_id":key.resource_id,
-            "slot":key.slot
-        }))
+        let dedupe_key = format!("image-publish-cleanup:{root_job_id}");
+        let jobs = self.state.job_scheduler.store();
+        let cleanup = if let Some(existing) = jobs
+            .get_by_dedupe_key(dedupe_key.clone())
+            .await
+            .map_err(|error| (error.to_string(), true))?
+        {
+            existing
+        } else {
+            let mut cleanup = NewJob::system(
+                IMAGE_PUBLICATION_QUEUE,
+                IMAGE_CLEANUP_JOB_KIND,
+                json!({
+                    "stage_key":stage_key,
+                    "namespace":key.namespace,
+                    "resource_id":key.resource_id,
+                    "slot":key.slot,
+                    "expected_size":expected_size
+                }),
+            );
+            cleanup.dedupe_key = Some(dedupe_key);
+            cleanup.dependencies = vec![context.job.id.clone()];
+            cleanup.priority = 10;
+            cleanup.max_attempts = 20;
+            let id = jobs
+                .enqueue(cleanup)
+                .await
+                .map_err(|error| (error.to_string(), true))?;
+            jobs.get(id)
+                .await
+                .map_err(|error| (error.to_string(), true))?
+                .ok_or_else(|| ("Cleanup job disappeared after enqueue".into(), true))?
+        };
+        Ok(json!({"cleanup_job_id":cleanup.id}))
+    }
+}
+
+struct ImageResultCleanupHandler {
+    state: AppState,
+}
+
+impl JobHandler for ImageResultCleanupHandler {
+    fn execute<'a>(&'a self, context: JobContext) -> JobFuture<'a> {
+        Box::pin(async move {
+            match self.verify_and_cleanup(&context).await {
+                Ok(result) => JobOutcome::Succeeded(result),
+                Err((message, retryable)) => JobOutcome::Failed { message, retryable },
+            }
+        })
+    }
+
+    fn run_during_foreground_activity(&self) -> bool {
+        true
+    }
+}
+
+impl ImageResultCleanupHandler {
+    async fn verify_and_cleanup(&self, context: &JobContext) -> Result<Value, (String, bool)> {
+        let payload = &context.job.payload;
+        let stage_key = required_text(payload, "stage_key")?;
+        let namespace = required_text(payload, "namespace")?;
+        let resource_id = required_text(payload, "resource_id")?;
+        let slot = payload
+            .get("slot")
+            .and_then(Value::as_u64)
+            .filter(|slot| (1..=u8::MAX as u64).contains(slot))
+            .ok_or_else(|| ("Invalid target slot in cleanup job".into(), false))?
+            as u8;
+        let expected_size = payload
+            .get("expected_size")
+            .and_then(Value::as_u64)
+            .filter(|size| *size > 0)
+            .ok_or_else(|| ("Invalid expected size in cleanup job".into(), false))?;
+        let key = ImageKey::new(namespace, resource_id, slot)
+            .map_err(|error| (format!("{error:?}"), false))?;
+        let metadata = self
+            .state
+            .store
+            .verify_and_delete_worker_result_staging(&stage_key, &key, expected_size)
+            .await
+            .map_err(classify_api_error)?;
+        Ok(json!({"published_size":metadata.content_length,"verified":true,"staging_deleted":true}))
     }
 }
 
@@ -674,16 +1113,34 @@ fn epoch_ms(time: SystemTime) -> u64 {
 async fn cleanup_unreferenced_staging(state: &AppState) -> Result<(), String> {
     let store = state.job_scheduler.store();
     let mut referenced = std::collections::HashSet::new();
+    let mut active_scan_complete = true;
     for status in [JobStatus::Pending, JobStatus::Running, JobStatus::RetryWait] {
-        for job in store
-            .list(Some(IMAGE_JOB_QUEUE.to_string()), Some(status), 1000)
+        let jobs = store
+            .list(None, Some(status), 1000)
             .await
-            .map_err(|error| error.to_string())?
-        {
+            .map_err(|error| error.to_string())?;
+        if jobs.len() == 1000 {
+            active_scan_complete = false;
+        }
+        for job in jobs {
             if let Some(stage_id) = job.payload.get("stage_id").and_then(Value::as_str) {
                 referenced.insert(stage_id.to_owned());
             }
+            if let Some(stage_key) = job
+                .progress
+                .get("output_stage_key")
+                .and_then(Value::as_str)
+                .or_else(|| job.payload.get("stage_key").and_then(Value::as_str))
+            {
+                referenced.insert(stage_key.to_owned());
+            }
         }
+    }
+    if !active_scan_complete {
+        tracing::warn!(
+            "skipping orphan staging cleanup because active jobs exceeded the scan limit"
+        );
+        return Ok(());
     }
     for stage_id in state
         .store
@@ -697,6 +1154,20 @@ async fn cleanup_unreferenced_staging(state: &AppState) -> Result<(), String> {
                 .delete_staged(&stage_id)
                 .await
                 .map_err(|error| format!("Could not remove orphaned staged upload: {error:?}"))?;
+        }
+    }
+    for stage_key in state
+        .store
+        .list_worker_result_staging()
+        .await
+        .map_err(|error| format!("Could not list worker result staging: {error:?}"))?
+    {
+        if !referenced.contains(&stage_key) {
+            state
+                .store
+                .delete_worker_result_staging(&stage_key)
+                .await
+                .map_err(|error| format!("Could not remove orphan worker result: {error:?}"))?;
         }
     }
     Ok(())

@@ -187,6 +187,19 @@ pub(crate) fn max_configured_input_bytes(
         .fold(global_max_input_bytes, usize::max)
 }
 
+#[cfg(feature = "workers")]
+pub(crate) fn max_configured_output_bytes(
+    global_max_output_bytes: usize,
+    profiles: &HashMap<String, ProcessingProfile>,
+    namespace_profiles: &HashMap<String, String>,
+) -> usize {
+    namespace_profiles
+        .values()
+        .filter_map(|profile_name| profiles.get(profile_name))
+        .filter_map(|profile| profile.max_output_bytes)
+        .fold(global_max_output_bytes, usize::max)
+}
+
 pub(super) fn parse_json_env<T>(name: &str) -> io::Result<T>
 where
     T: for<'de> Deserialize<'de> + Default,

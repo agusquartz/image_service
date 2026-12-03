@@ -2,10 +2,11 @@
 
 [← Back to README](README.md)
 
-Image Service is intentionally small. Today, one `image_service` process runs
-`file-core`, invokes `processor-image` in-process, and stores results through
-OpenDAL. The long-term goal is to make deployment-specific behavior
-configurable while preserving this stable core pipeline:
+The repository is building self-hosted file infrastructure as a service, with
+image processing as its first capability. The default `image_service` build
+runs `file-core`, invokes `processor-image` in-process, and stores results
+through OpenDAL. Feature-selected builds can omit the in-process processor and
+use the separate `image-worker` executable instead:
 
 ```text
 HTTP
@@ -18,13 +19,25 @@ file-core
   +----> OpenDAL -> LocalFS or S3-compatible storage
 ```
 
-The `worker-protocol` crate contains versioned DTOs only. The generic durable
+The `workers` Cargo feature lets Core dispatch both synchronous image requests
+and durable image jobs to a separate `image-worker` process using authenticated
+HTTP control messages. Synchronous requests await the worker result before
+responding; durable jobs retain Core-owned job state and retry behavior. Core owns
+the SQLite/WAL job record, lease, retry policy, and staged source. The worker
+writes its output to shared storage under a per-attempt staging key; Core then
+queues one durable job to copy it to the final key and a dependent job to
+verify object sizes and delete the temporary object. The image bytes do not
+pass through Core during final publication. Worker assignments and transfer
+buffers are transient; after a Core restart, the durable job is reclaimed and
+can resume from the output-stage checkpoint. The
+`worker-protocol` crate defines the versioned DTOs. The generic durable
 SQLite/WAL job catalog and in-process scheduler run storage inventory,
 mutation-recovery, verification, maintenance, and policy-audit jobs when
 storage usage is enabled. Explicit `/api/image-jobs/...` endpoints also stage
 source uploads and enqueue durable image-processing jobs; the existing
-`/api/images/...` contract remains synchronous. Worker registry, remote
-transport, and remote worker runtime remain future work.
+`/api/images/...` contract remains synchronous regardless of whether image
+processing runs in Core or in a separate worker. Video and other processor
+workers, mutual TLS, and cross-Core coordination remain future work.
 
 The project should remain simple where possible. New abstractions should be introduced only when they solve a real deployment or application requirement.
 
@@ -61,7 +74,7 @@ Atomic filesystem writes       yes
 WebP reduction                 yes (valid WebP inputs within both maximum output dimensions and byte limit pass through without lossy re-encoding; all inputs are still fully decoded/validated)
 Configurable image limits      yes (input/output bytes, output width/height)
 Resource safety checks         yes (configuration-sized admission budgets, checked estimates/arithmetic, platform and semaphore bounds; no arbitrary project ceiling)
-Supply-chain checks            yes (cargo-deny, container scan, runtime SPDX SBOM artifact, SHA-pinned Actions, weekly Dependabot)
+Supply-chain checks            yes (cargo-deny, Core/worker container scans, separate runtime SPDX SBOM artifacts, SHA-pinned Actions, weekly Dependabot)
 Read/write authentication      yes (both private by default; API key required at startup)
 Read/write rate limits        yes (per socket IP, configurable fixed windows)
 Observability                 yes (JSON tracing logs, request IDs, optional Prometheus metrics)
@@ -70,10 +83,11 @@ Delete endpoint                yes
 Operational SQLite catalogs    yes (durable jobs; opt-in storage inventory)
 Processing profiles            yes (optional namespace-specific WebP settings)
 Runtime processing policy      yes (profiles override input/output byte limits and dimensions; omitted fields inherit global settings and built-in defaults)
-Cargo workspace                yes (Core, processor contract, image processor, and versioned worker protocol crates; default image build remains compatible)
-Selective feature builds       yes (image API by default; Core-only and Core-plus-protocol compile variants; worker dispatch is not implemented)
+Cargo workspace                yes (Core, processor contract, image processor, worker protocol, and image-worker runtime crates; default image build remains compatible)
+Selective feature builds       yes (image API by default; Core-only, protocol-only, and worker-dispatch variants)
+Remote image workers           yes (optional durable async dispatch over local UDS or remote HTTP; Core owns persistence, retries, copy publication, verification, and staging cleanup)
 Linux Docker distribution       implemented and PR builds verified for amd64/arm64; versioned GHCR publication awaits the next release
-Linux release binaries          automated amd64/arm64 builds and checksums configured; published v0.1.0 baseline contains amd64 only
+Linux release binaries          automated amd64/arm64 Core and worker builds with checksums; published v0.1.0 baseline contains only the amd64 Core binary
 Version-triggered releases      yes (version bump on main; Docker publication dispatched after release creation)
 ```
 
@@ -477,15 +491,30 @@ The current per-process rate limiter does not share counters across replicas and
 
 ### Remote Worker Execution
 
-The durable scheduler currently runs handlers inside the Core process. The
-`worker-protocol` crate provides versioned DTOs but does not yet implement
-worker registration, transport, or remote dispatch. A future worker runtime
-could execute staged image jobs in separately deployed processor workers,
-while preserving durable job identity, leases, retries, and status reporting.
-That requires a defined storage-reference contract, worker authentication,
-lease and cancellation behavior across processes, and recovery when workers
-disconnect. These are not prerequisites for using the current in-process
-async image-job API.
+Core can execute image processing locally or dispatch synchronous
+`/api/images/...` requests and durable `/api/image-jobs/...` work to separately
+deployed `image-worker` processes.
+Workers register their image capability, long-poll Core, fetch staged input,
+process it, and write output to the shared backend's per-attempt staging key.
+Core validates assignment metadata, then creates separate durable copy and
+verify/delete jobs in its publication queue. This is opt-in with the `workers`
+build feature and `IMAGE_WORKERS_ENABLED=true`. Builds that include
+`image-inprocess` can fall back to the local processor when no compatible worker
+is registered; a worker-only Core build has no local processor and requires an
+available worker. Synchronous `/api/images/...` requests wait for the selected
+processor to finish before returning their normal response.
+
+SQLite/WAL remains local to one Core instance. Worker assignment state is
+in-memory, but the accepted job, staged source, attempt count, and final result
+stay durable in Core; a timeout, worker loss, or Core restart lets the job be
+retried from staging. Processing is at least once, so the Core's target fence
+and conditional publication prevent stale attempts from replacing newer data.
+Local worker control uses HTTP over a Unix-domain socket, protected by the
+socket's owner-only filesystem permissions and a shared bearer token. Remote
+worker control uses authenticated HTTP on the Core listener and is intended
+for a trusted private network or TLS-terminating proxy. Mutual TLS, cross-Core
+coordination, shared workers serving multiple Core instances, and workers for
+video/document/blob processors remain future work.
 
 ---
 
@@ -739,10 +768,10 @@ crates/
 ├── file-core/                  # implemented
 ├── processor-contract/         # implemented
 ├── processor-image/            # implemented
-├── worker-protocol/            # DTOs implemented; transport pending
+├── worker-protocol/            # versioned DTOs implemented
 ├── processor-video/            # future, when required
 ├── processor-document/         # future, when required
-└── worker-runtime/              # future registration and dispatch
+└── worker-runtime/              # image-worker executable and Core polling
 ```
 
 If storage construction becomes sufficiently complex, a dedicated infrastructure crate or module could be introduced:

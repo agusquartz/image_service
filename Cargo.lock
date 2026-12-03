@@ -534,6 +534,7 @@ dependencies = [
  "base64 0.22.1",
  "dirs",
  "futures-util",
+ "hex",
  "httpdate",
  "image",
  "job-scheduler",
@@ -1663,6 +1664,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1672,6 +1674,8 @@ dependencies = [
  "bytes",
  "image",
  "processor-contract",
+ "serde",
+ "serde_json",
  "tracing",
  "webp",
 ]
@@ -1926,6 +1930,8 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "serde",
+ "serde_json",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -3051,8 +3057,29 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 name = "worker-protocol"
 version = "0.1.0"
 dependencies = [
+ "processor-contract",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "worker-runtime"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "dirs",
+ "hex",
+ "opendal",
+ "processor-contract",
+ "processor-image",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "worker-protocol",
 ]
 
 [[package]]

@@ -1,16 +1,18 @@
-#[cfg(feature = "images")]
+#[cfg(feature = "image-api")]
 use crate::image_jobs::{create_image_job, get_image_job_status, replace_image_job};
-#[cfg(feature = "images")]
+#[cfg(feature = "image-api")]
 use crate::resumable_uploads::{
     create_post_session, create_put_session, delete_session, head_session, patch_session,
     tus_options,
 };
-#[cfg(feature = "images")]
+#[cfg(feature = "image-api")]
 use crate::storage_usage::{
     get_policy_audit, get_policy_audit_findings, get_usage, get_view_counts,
     request_reconciliation, start_policy_audit,
 };
-#[cfg(feature = "images")]
+#[cfg(feature = "workers")]
+use crate::worker_dispatch::{get_worker_input, poll_worker, post_worker_result, register_worker};
+#[cfg(feature = "image-api")]
 use crate::{
     config::MULTIPART_OVERHEAD_BYTES,
     images::handler::{
@@ -24,9 +26,9 @@ use crate::{
     state::AppState,
 };
 
-#[cfg(feature = "images")]
+#[cfg(feature = "image-api")]
 use axum::extract::DefaultBodyLimit;
-#[cfg(feature = "images")]
+#[cfg(feature = "image-api")]
 use axum::routing::post;
 use axum::{
     Router,
@@ -69,7 +71,23 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health/live", get(live))
         .route("/health/ready", get(ready));
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "workers")]
+    if state.worker_dispatcher.enabled() && state.worker_socket_path.is_none() {
+        router = router
+            .route("/internal/workers/register", post(register_worker))
+            .route("/internal/workers/next", post(poll_worker))
+            .route(
+                "/internal/workers/jobs/{assignment_id}/input",
+                get(get_worker_input),
+            )
+            .route(
+                "/internal/workers/jobs/{assignment_id}/result",
+                post(post_worker_result)
+                    .layer(DefaultBodyLimit::max(state.max_request_output_bytes)),
+            );
+    }
+
+    #[cfg(feature = "image-api")]
     {
         let max_request_bytes = state
             .max_request_source_bytes
@@ -147,6 +165,23 @@ pub fn build_router(state: AppState) -> Router {
             observe_request,
         ))
         .with_state(state)
+}
+
+#[cfg(feature = "workers")]
+pub(crate) fn build_worker_socket_router(state: AppState) -> Router {
+    Router::new()
+        .route("/internal/workers/register", post(register_worker))
+        .route("/internal/workers/next", post(poll_worker))
+        .route(
+            "/internal/workers/jobs/{assignment_id}/input",
+            get(get_worker_input),
+        )
+        .route(
+            "/internal/workers/jobs/{assignment_id}/result",
+            post(post_worker_result).layer(DefaultBodyLimit::max(state.max_request_output_bytes)),
+        )
+        .with_state(state.clone())
+        .layer(middleware::from_fn_with_state(state, observe_request))
 }
 
 async fn tus_response_headers(request: Request, next: Next) -> Response {

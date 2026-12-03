@@ -12,6 +12,15 @@ pub(super) struct JobSettings {
     pub storage_usage_enabled: bool,
     pub storage_catalog_path: PathBuf,
     pub storage_inventory_interval_seconds: u64,
+    pub workers_enabled: bool,
+    #[cfg(feature = "workers")]
+    pub worker_auth_token: Option<String>,
+    #[cfg(feature = "workers")]
+    pub worker_socket_path: Option<PathBuf>,
+    #[cfg(feature = "workers")]
+    pub worker_assignment_timeout_seconds: u64,
+    #[cfg(feature = "workers")]
+    pub worker_pending_capacity: usize,
 }
 
 pub(super) fn load() -> io::Result<JobSettings> {
@@ -45,6 +54,29 @@ pub(super) fn load() -> io::Result<JobSettings> {
         60,
         31 * 24 * 60 * 60,
     )?;
+    let workers_enabled = parse_bool_env("IMAGE_WORKERS_ENABLED", false)?;
+    let worker_auth_token = env::var("IMAGE_WORKER_AUTH_TOKEN")
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty());
+    validate_worker_token(workers_enabled, worker_auth_token.as_deref())?;
+    let worker_socket_path = env::var("IMAGE_WORKER_SOCKET_PATH")
+        .ok()
+        .map(|path| path.trim().to_string())
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    if !workers_enabled && worker_socket_path.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "IMAGE_WORKER_SOCKET_PATH requires IMAGE_WORKERS_ENABLED=true",
+        ));
+    }
+    let worker_assignment_timeout_seconds =
+        parse_bounded_u64("IMAGE_WORKER_ASSIGNMENT_TIMEOUT_SECONDS", 300, 5, 86_400)?;
+    let worker_pending_capacity =
+        parse_bounded_usize("IMAGE_WORKER_PENDING_CAPACITY", 64, 1, 65_536)?;
+    #[cfg(not(feature = "workers"))]
+    let _ = (worker_assignment_timeout_seconds, worker_pending_capacity);
     let background_window_utc = env::var("IMAGE_BACKGROUND_WINDOW_UTC")
         .ok()
         .map(|window| window.trim().to_string())
@@ -65,7 +97,26 @@ pub(super) fn load() -> io::Result<JobSettings> {
         storage_usage_enabled,
         storage_catalog_path,
         storage_inventory_interval_seconds,
+        workers_enabled,
+        #[cfg(feature = "workers")]
+        worker_auth_token,
+        #[cfg(feature = "workers")]
+        worker_socket_path,
+        #[cfg(feature = "workers")]
+        worker_assignment_timeout_seconds,
+        #[cfg(feature = "workers")]
+        worker_pending_capacity,
     })
+}
+
+fn validate_worker_token(workers_enabled: bool, worker_auth_token: Option<&str>) -> io::Result<()> {
+    if workers_enabled && worker_auth_token.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "IMAGE_WORKERS_ENABLED=true requires IMAGE_WORKER_AUTH_TOKEN",
+        ));
+    }
+    Ok(())
 }
 
 fn configured_path(
@@ -95,5 +146,17 @@ fn configured_path(
             io::ErrorKind::InvalidInput,
             format!("Could not read {name}: {error}"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_worker_token;
+
+    #[test]
+    fn worker_token_is_required_only_when_worker_dispatch_is_enabled() {
+        assert!(validate_worker_token(false, None).is_ok());
+        assert!(validate_worker_token(true, None).is_err());
+        assert!(validate_worker_token(true, Some("separate-secret")).is_ok());
     }
 }
