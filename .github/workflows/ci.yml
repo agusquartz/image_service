@@ -59,7 +59,7 @@ jobs:
         run: cargo build --release --locked
 
   worker-dispatch:
-    name: Core and image-worker smoke test
+    name: UDS, TCP, and mTLS worker smoke tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -81,6 +81,10 @@ jobs:
         run: |
           WORKER_TRANSPORT=uds bash scripts/worker_smoke_test.sh
           WORKER_TRANSPORT=tcp bash scripts/worker_smoke_test.sh
+          WORKER_TRANSPORT=tls bash scripts/worker_smoke_test.sh
+
+      - name: Exercise remote worker with ephemeral MinIO storage
+        run: bash scripts/worker_minio_smoke_test.sh
 
   storage-integration:
     name: LocalFS and MinIO storage integration

@@ -101,11 +101,17 @@ Worker dispatch is disabled by default. Enabling it requires
 `IMAGE_WORKER_AUTH_TOKEN`; this token is not the public API key. In local UDS
 mode, Core creates the socket with mode `0600` and the Unix listener exposes
 only worker control routes. Keep the socket directory private and share only
-that directory with worker containers. In TCP mode, the worker routes are
-served on the Core listener, so restrict reachability to trusted workers or a
-TLS-terminating private proxy. Worker endpoints bypass the public per-IP rate
-limiter because they authenticate with the separate worker token and use one
-of these private transports.
+that directory with worker containers. For remote TCP workers, the worker
+requires HTTPS outside loopback and verifies the server certificate and
+hostname. A private CA can be configured; a client certificate/key pair can
+also authenticate the worker to a trusted TLS-terminating proxy. Core's HTTP
+listener must be private to that proxy, which remains responsible for enforcing
+client-certificate validation. The separate bearer token is still required by
+Core. Worker endpoints bypass the public per-IP rate limiter because they
+authenticate with this token and use a private transport. When public image
+routes share the hostname, configure the proxy or firewall to allow
+`/internal/workers/*` only from the worker VPN/network while leaving the public
+image routes under their normal policy; see [Deployment](deployment.md#durable-internal-job-scheduler).
 
 Workers are trusted code within the deployment boundary: a worker can read
 staged image input and write processing output for its assigned jobs under the
@@ -117,8 +123,13 @@ and confirms backend copy success plus matching destination/staging byte lengths
 before deleting temporary output. Core owns the durable job record and queues
 the final copy and separate verify/delete steps. Treat workers and their
 storage credentials as trusted deployment components. The
-current shared bearer token is not mutual TLS, and remote TCP mode should not
-be exposed to the public internet.
+The current Core does not terminate TLS itself. Do not expose its worker routes
+directly to the public internet: use a trusted TLS proxy with network isolation,
+and configure mutual TLS there if worker-specific certificate identity is
+required. Core and workers still use the shared bearer token as application
+authorization. Workers also need access to the same configured storage backend;
+storage credentials are deployment-level credentials and are not scoped per
+assignment by the service.
 
 Storage usage reporting is opt-in through `IMAGE_STORAGE_USAGE_ENABLED`. When
 enabled, all `/api/storage/*` usage, view-count, reconciliation, and audit endpoints always

@@ -162,9 +162,13 @@ Assignment leases and buffers are transient, while the source, durable job
 identity, attempts, and final publication remain Core-owned. Core retries an
 expired or interrupted assignment from the durable staged source. The local
 transport is HTTP over a Unix-domain socket and relies on filesystem
-permissions plus the worker bearer token. Remote workers can connect over HTTP
-on the Core host and port, intended for a trusted private network or trusted
-TLS proxy; mTLS and cross-Core coordination remain future extensions.
+permissions plus the worker bearer token. Remote workers use verified HTTPS;
+optional client certificates can authenticate them to a trusted TLS proxy,
+while Core still checks its separate bearer token. Core itself currently
+accepts plain HTTP from that proxy and must be network-isolated from other
+clients. Heartbeats keep long-running workers registered; reconnects use
+backoff and workers register again after a Core restart. Cross-Core
+coordination remains a future extension.
 The Core and worker must share the configured storage backend. The worker writes
 only its per-attempt result under the reserved `__image_worker_results/` prefix;
 Core uses OpenDAL copy/stat/delete operations to publish and clean it. The

@@ -634,6 +634,17 @@ dependent job verifies object lengths and deletes the temporary result. See
 [Background Jobs](jobs.md#remote-image-worker-dispatch) for Core and worker
 environment variables and recovery behavior.
 
+For a worker on another host, `IMAGE_WORKER_CORE_URL` must use HTTPS; plain HTTP
+is accepted only for loopback development. The worker verifies the server
+certificate and hostname. `IMAGE_WORKER_TLS_CA_CERT_PATH` adds a private CA;
+`IMAGE_WORKER_TLS_CLIENT_CERT_PATH` and `IMAGE_WORKER_TLS_CLIENT_KEY_PATH`
+configure an optional PEM client identity for mutual TLS at a trusted proxy.
+Protect the private key as a deployment secret. Core still requires
+`IMAGE_WORKER_AUTH_TOKEN`, and its HTTP listener must be reachable only from
+the TLS proxy. `IMAGE_WORKER_HEARTBEAT_INTERVAL_SECONDS` defaults to `10`
+seconds (`1..=60`); keep it below the Core assignment timeout. The worker uses
+capped backoff and re-registers after Core restarts.
+
 ### Storage usage catalog
 
 Storage usage reporting is opt-in to preserve existing deployments. Set
