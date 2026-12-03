@@ -4,11 +4,22 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, imageo
 use processor_contract::{
     Capability, ProcessingError, ProcessingOutput, ProcessingRequest, Processor,
 };
+use serde::Deserialize;
+use serde_json::json;
 use std::{io::Cursor, time::Instant};
 use webp::Encoder;
 
 pub const DEFAULT_MAX_IMAGE_DIMENSION: u32 = 12_000;
 pub const DEFAULT_MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageProcessingOptions {
+    output_width: u32,
+    output_height: u32,
+    max_decode_dimension: u32,
+    max_decode_allocation_bytes: u64,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ImageProcessor;
@@ -101,9 +112,8 @@ impl Processor for ImageProcessor {
         let (bytes, width, height) = process_image_blocking(request)?;
         Ok(ProcessingOutput {
             bytes,
-            media_type: "image/webp",
-            width,
-            height,
+            media_type: "image/webp".to_string(),
+            metadata: json!({"format":"webp", "width":width, "height":height}),
         })
     }
 }
@@ -118,6 +128,15 @@ fn process_image_blocking(
     let processing_started = Instant::now();
     let decode_started = Instant::now();
     let queue_wait_us = request.queue_wait_us;
+    let options: ImageProcessingOptions =
+        serde_json::from_value(request.options.clone()).map_err(|error| {
+            ProcessingError::Failed(format!("Invalid image processor options: {error}"))
+        })?;
+    let max_output_bytes = request
+        .limits
+        .max_output_bytes
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| ProcessingError::Failed("A valid output byte limit is required".into()))?;
     let format = image::guess_format(&request.source)
         .map_err(|_| ProcessingError::UnsupportedMediaType("Unknown image format".to_string()))?;
 
@@ -153,11 +172,11 @@ fn process_image_blocking(
     // intentionally expensive image files.
     let mut limits = Limits::default();
 
-    limits.max_image_width = Some(request.max_decode_dimension);
+    limits.max_image_width = Some(options.max_decode_dimension);
 
-    limits.max_image_height = Some(request.max_decode_dimension);
+    limits.max_image_height = Some(options.max_decode_dimension);
 
-    limits.max_alloc = Some(request.max_decode_allocation_bytes);
+    limits.max_alloc = Some(options.max_decode_allocation_bytes);
 
     reader.limits(limits);
 
@@ -186,9 +205,9 @@ fn process_image_blocking(
     let already_compliant_webp = format == ImageFormat::WebP
         && !animated_webp
         && orientation == Orientation::NoTransforms
-        && dimensions.0 <= request.output_width
-        && dimensions.1 <= request.output_height
-        && request.source.len() <= request.max_output_bytes;
+        && dimensions.0 <= options.output_width
+        && dimensions.1 <= options.output_height
+        && request.source.len() <= max_output_bytes;
     let result = if already_compliant_webp {
         // The input has already been fully decoded and validated. Reuse its
         // allocation rather than resizing and encoding it again.
@@ -196,9 +215,9 @@ fn process_image_blocking(
     } else {
         compress_webp(
             image,
-            request.max_output_bytes,
-            request.output_width,
-            request.output_height,
+            max_output_bytes,
+            options.output_width,
+            options.output_height,
         )
         .map(|(bytes, width, height)| (Bytes::from(bytes), width, height))
     };
@@ -415,7 +434,7 @@ mod tests {
         crop_to_target_ratio, declared_mime_is_acceptable, dimensions_within_bounds, inspect_image,
     };
     use bytes::Bytes;
-    use processor_contract::{ProcessingRequest, Processor};
+    use processor_contract::{ProcessingLimits, ProcessingRequest, Processor};
     use std::io::Cursor;
 
     fn request(
@@ -427,11 +446,15 @@ mod tests {
         ProcessingRequest {
             source,
             declared_media_type: Some("image/webp".to_string()),
-            max_output_bytes,
-            output_width,
-            output_height,
-            max_decode_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
-            max_decode_allocation_bytes: DEFAULT_MAX_DECODE_ALLOC,
+            limits: ProcessingLimits {
+                max_output_bytes: Some(max_output_bytes as u64),
+            },
+            options: serde_json::json!({
+                "output_width": output_width,
+                "output_height": output_height,
+                "max_decode_dimension": DEFAULT_MAX_IMAGE_DIMENSION,
+                "max_decode_allocation_bytes": DEFAULT_MAX_DECODE_ALLOC,
+            }),
             queue_wait_us: 0,
         }
     }
@@ -535,7 +558,13 @@ mod tests {
 
         assert_eq!(output.bytes, source);
         assert_eq!(output.bytes.as_ptr(), source_ptr);
-        assert_eq!((output.width, output.height), (1024, 576));
+        assert_eq!(
+            (
+                output.metadata["width"].as_u64(),
+                output.metadata["height"].as_u64()
+            ),
+            (Some(1024), Some(576))
+        );
     }
 
     #[test]
@@ -546,7 +575,13 @@ mod tests {
             .expect("valid WebP should be resized");
 
         assert_ne!(output.bytes.as_ref(), source.as_slice());
-        assert_eq!((output.width, output.height), (16, 16));
+        assert_eq!(
+            (
+                output.metadata["width"].as_u64(),
+                output.metadata["height"].as_u64()
+            ),
+            (Some(16), Some(16))
+        );
     }
 
     #[test]
@@ -562,6 +597,7 @@ mod tests {
             .expect("processor should reduce the output to the configured byte limit");
 
         assert!(output.bytes.len() <= 64);
-        assert!(output.width <= 64 && output.height <= 64);
+        assert!(output.metadata["width"].as_u64().unwrap() <= 64);
+        assert!(output.metadata["height"].as_u64().unwrap() <= 64);
     }
 }
