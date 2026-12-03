@@ -89,12 +89,12 @@ Git sources. Multiple versions are reported as warnings for maintainers to
 review; a justified exception must be narrow, documented, and include a reason
 and removal condition.
 
-The same CI workflow builds the runtime container, scans operating-system and
-crate packages with Trivy, and fails for fixed or unfixed Critical/High findings
-only when a fix is available (`ignore-unfixed` is enabled). It also generates
-an SPDX JSON SBOM for the exact runtime image and uploads it as a 30-day Actions
-artifact. This is a CI artifact, not a signed release attestation, and it is not
-published as a container tag.
+The same CI workflow builds the Core and worker runtime containers, scans
+operating-system and crate packages with Trivy, and fails for fixed or unfixed
+Critical/High findings only when a fix is available (`ignore-unfixed` is
+enabled). It also generates an SPDX JSON SBOM for each exact runtime image and
+uploads both as 30-day Actions artifacts. These are CI artifacts, not signed
+release attestations, and they are not published as container tags.
 
 GitHub Actions used by the workflows are pinned to full commit SHAs. Dependabot
 checks Cargo dependencies and GitHub Actions weekly and opens update pull

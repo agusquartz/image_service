@@ -76,26 +76,68 @@ Feature variants are:
 ```bash
 cargo build --release --locked --no-default-features
 cargo build --release --locked --no-default-features --features worker-protocol
+cargo build --release --locked --no-default-features --features workers
+cargo build --release --locked --no-default-features --features images,workers
 cargo build --release --locked --no-default-features --features all
+cargo build --release --locked --package worker-runtime --bin image-worker
 ```
 
-Builds without `images` expose health/readiness and optional metrics; they do
-not expose image routes. The durable scheduler remains an internal Core
-facility, but no image-processing queue is registered without `images`. The
-`worker-protocol` feature adds versioned worker/job DTOs only; remote worker
-transport and dispatch are not implemented. Use the default build for a
-functioning image API.
+Builds without `image-api` expose health/readiness and optional metrics but do
+not expose image routes. The `worker-protocol` feature adds versioned worker/job
+DTOs. The `images` feature includes the image API and local processor. The
+`workers` feature includes the image API and authenticated worker dispatch but
+does not link `processor-image`; set `IMAGE_WORKERS_ENABLED=true` and build the
+separate `image-worker` executable from `worker-runtime`. Combining
+`images,workers` enables local fallback if no worker is available. Both
+synchronous `/api/images/...` and durable asynchronous `/api/image-jobs/...`
+processing can use the worker. Synchronous handlers wait for a worker result
+before responding; the image-job API returns `202 Accepted` and completes via
+the durable scheduler.
 
 The Dockerfile explicitly builds package `image_service`. Its default is
-`IMAGE_SERVICE_FEATURES=images`; use `--build-arg IMAGE_SERVICE_FEATURES=all`
-to include all implemented features, or `--build-arg IMAGE_SERVICE_FEATURES=worker-protocol`
-to build the Core with the protocol DTOs but without image routes:
+`IMAGE_SERVICE_FEATURES=images`; use `--build-arg IMAGE_SERVICE_FEATURES=workers`
+for a worker-only Core with no in-process image processor, or `all` to include
+both dispatch and local fallback. `worker-protocol` alone only builds the DTOs.
+`Dockerfile.worker` builds the separate image-worker container:
 
 ```bash
 docker build --tag image-service:local .
 docker build --build-arg IMAGE_SERVICE_FEATURES=all --tag image-service:all .
-docker build --build-arg IMAGE_SERVICE_FEATURES=worker-protocol --tag image-service:core-workers .
+docker build --build-arg IMAGE_SERVICE_FEATURES=workers --tag image-service:core-workers .
+docker build --file Dockerfile.worker --tag image-service-worker:local .
 ```
+
+Set `IMAGE_WORKERS_ENABLED=true` and the same `IMAGE_WORKER_AUTH_TOKEN` on Core
+and each worker. For a local worker, set `IMAGE_WORKER_SOCKET_PATH` on Core and
+`IMAGE_WORKER_CORE_SOCKET` on the worker to the same socket path. In Docker,
+mount one dedicated shared volume at `/run/image-worker` in both containers,
+then set both paths to `/run/image-worker/core.sock`. Both distroless images
+run as UID 65532, matching the socket's owner-only permissions. This volume
+contains only the socket, not the Core's SQLite data or image storage.
+
+For a worker on another host, leave `IMAGE_WORKER_SOCKET_PATH` unset and set
+`IMAGE_WORKER_CORE_URL` on the worker, for example `http://image-core:3000`.
+Set `IMAGE_BIND=0.0.0.0:3000` on Core if needed and restrict the control API to
+a private network or a trusted TLS proxy. This mode uses the same shared bearer
+token over HTTP.
+
+Core and worker must also share the configured image-storage backend. For
+LocalFS, mount the same persistent storage volume at the configured
+`IMAGE_STORAGE_ROOT` in both containers. For S3-compatible storage, configure
+the same endpoint, bucket, region, and key prefix. Workers write only under
+`__image_worker_results/`; Core uses OpenDAL to copy the result to its canonical
+key, then a second durable job verifies destination/staging sizes and removes
+the temporary object. Give the worker write permission to the result prefix
+only when the backend supports prefix-scoped credentials. Core needs access to
+copy, stat, and delete result objects and write canonical image keys. The
+storage volume/bucket and Core's job database must be persistent for accepted
+jobs to survive restarts.
+
+Versioned releases publish the worker container separately as
+`ghcr.io/agusquartz/image_service:worker-vX.Y.Z` with Linux `amd64` and `arm64`
+variants, plus the moving `worker-latest` tag. The regular image tags continue
+to refer to Core. The same release workflow attaches standalone Core and
+`image-worker` binaries with SHA-256 checksums for both architectures.
 
 Then run the generated binary.
 

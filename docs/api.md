@@ -433,11 +433,16 @@ Repeated `POST` requests do not replace an image; use `PUT` to replace it.
 ### Choosing synchronous or asynchronous uploads
 
 Choose the synchronous `/api/images/...` routes when the calling operation
-needs the optimized image result immediately. A successful `POST` or `PUT`
-returns after validation, image processing, and storage finish, so the client
+needs the optimized image result immediately. Processing may run in Core or in
+a separately configured image worker; either way, a successful `POST` or `PUT`
+returns only after validation, image processing, and storage finish, so the client
 can immediately use the returned image URL or request the image. This fits a
 small interactive upload where the user can wait for completion and the caller
-needs a definite success or error in the same request.
+needs a definite success or error in the same request. When using a worker,
+Core waits for that worker within the HTTP request; use `/api/image-jobs/...`
+instead if the client should not keep the request open while processing runs.
+The worker assignment timeout bounds this wait; align client and proxy request
+timeouts with `IMAGE_WORKER_ASSIGNMENT_TIMEOUT_SECONDS`.
 
 Choose `/api/image-jobs/...` when the surrounding software should accept work
 without holding its own request open for image processing. This fits bulk ERP
@@ -549,9 +554,13 @@ also cancel queued work for their target. Resource DELETE cancels active image
 jobs for that resource. During an async PUT, GET continues to serve the
 previously published image until the replacement is ready.
 
-The `__image_jobs/` prefix is reserved by the service but does not establish
-separate filesystem or bucket ACLs. Restrict direct access to the configured
-storage backend using its normal permission controls.
+The `__image_jobs/` and `__image_worker_results/` prefixes are reserved by the
+service but do not establish separate filesystem or bucket ACLs. Restrict
+direct access to the configured storage backend using its normal permission
+controls. When remote worker dispatch is enabled, Core and worker must share
+the configured storage backend; workers write per-attempt outputs to the
+`__image_worker_results/` prefix, and Core copies, verifies, then deletes them
+through separate durable jobs.
 
 `Idempotency-Key` is optional and accepts 1 to 128 visible ASCII characters.
 Repeating the same key with the same method, destination, and content returns

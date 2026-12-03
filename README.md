@@ -1,11 +1,11 @@
-# Image Service
+# File Infrastructure as a Service
 
 [![CI](https://github.com/agusquartz/image_service/actions/workflows/ci.yml/badge.svg)](https://github.com/agusquartz/image_service/actions/workflows/ci.yml)
 [![Latest stable release](https://img.shields.io/github/v/release/agusquartz/image_service?display_name=tag&label=latest%20stable%20release)](https://github.com/agusquartz/image_service/releases/latest)
 [![License](https://img.shields.io/github/license/agusquartz/image_service)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)](https://www.rust-lang.org/)
 
-**Self-hosted image processing and storage for dedicated deployments and multi-tenant applications.**
+**Self-hosted file infrastructure as a service, with image processing as its first capability.**
 
 Run a dedicated instance for one organization, or connect it to a multi-tenant
 ERP that maps each tenant to one or more namespaces. The ERP enforces that
@@ -15,15 +15,15 @@ to the whole instance.
 Read the [tenant partitioning guide](docs/tenant-partitioning.md) for examples
 and security boundaries.
 
-Image Service validates and decodes uploaded images with defensive limits, then stores WebP within the configured output-size limit. `IMAGE_OUTPUT_WIDTH` and `IMAGE_OUTPUT_HEIGHT` are maximum dimensions, not an exact canvas: an image that fits both is not enlarged or cropped. For example, 1024×576 fits within the default 1024×1024 bounds and keeps its aspect ratio. If either side exceeds its maximum, the image is center-cropped to the configured aspect ratio and resized down only if needed to fit the bounds. A static WebP that already fits the dimensions and byte limit and needs no orientation transform is preserved as-is.
+The current image capability validates and decodes uploads with defensive limits, then stores WebP within the configured output-size limit. `IMAGE_OUTPUT_WIDTH` and `IMAGE_OUTPUT_HEIGHT` are maximum dimensions, not an exact canvas: an image that fits both is not enlarged or cropped. For example, 1024×576 fits within the default 1024×1024 bounds and keeps its aspect ratio. If either side exceeds its maximum, the image is center-cropped to the configured aspect ratio and resized down only if needed to fit the bounds. A static WebP that already fits the dimensions and byte limit and needs no orientation transform is preserved as-is.
 
-Storage is provided through OpenDAL. The currently compiled backends are local filesystem and S3/S3-compatible object storage. HTTP handling, image processing, application orchestration, validation, and storage are intentionally separated so additional processing policies and storage backends can be added without coupling them to the HTTP layer.
+Storage is provided through OpenDAL. The currently compiled backends are local filesystem and S3/S3-compatible object storage. HTTP handling, application orchestration, processing capabilities, validation, and storage are intentionally separated so additional file processors and storage backends can be added without coupling them to the HTTP layer.
 
-## Why Image Service?
+## Why file infrastructure as a service?
 
-Applications often need image uploads without wanting image decoding, optimization, storage layout, and delivery logic embedded in the main application.
+Applications often need file storage and processing without embedding storage layout, validation, processing, and delivery logic in the main application.
 
-Image Service isolates that responsibility behind a small HTTP API:
+This service provides that responsibility behind an HTTP API. Image handling is the first implemented processing capability:
 
 ```mermaid
 ---
@@ -131,7 +131,7 @@ flowchart TB
     REMOTE -. future transport .-> OTHER_WORKERS
 ```
 
-The solid path shows the current implementation: `file-core` handles HTTP requests and invokes image processing in-process. The normal image routes are synchronous; the explicit `/api/image-jobs/...` routes stage the source and enqueue durable image processing, with a narrow status endpoint. When storage usage is enabled, SQLite/WAL jobs maintain the inventory, recover mutation-journal entries, verify stored images against current policy, and reprocess repairable violations with conditional writes. Dashed paths are future work: remote worker dispatch, worker processes, and video processing. `worker-protocol` currently provides versioned DTOs only.
+Core owns durable job records and stage objects. With the `workers` feature, both synchronous `/api/images/...` requests and durable `/api/image-jobs/...` jobs can dispatch image processing to a separate `image-worker` process; local workers use an authenticated Unix-domain socket, while remote workers can use Core's authenticated HTTP listener. A synchronous request waits for the worker result before responding. An async job still returns `202 Accepted` after durable enqueue and is completed by the scheduler. Builds that include `image-inprocess` can use local processing as a fallback; worker-only builds require a configured worker. The worker writes output to shared storage staging; Core queues a server-side copy job followed by a verification and staging-cleanup job. Video processing and additional worker capabilities are future work.
 
 ## Deployment Model and Production Use
 
@@ -149,6 +149,7 @@ The version currently on `main` is used in production by two companies running a
 - Resource image listing, HEAD metadata checks, and idempotent deletion.
 - POST creates only in an unused slot; PUT creates or replaces the complete image.
 - Optional durable asynchronous image processing through `/api/image-jobs/...`; existing `/api/images/...` routes remain synchronous.
+- Optional separate image-worker processes for synchronous image requests and durable async jobs over local UDS or remote HTTP, with Core-owned SQLite/WAL job state and retry recovery for durable jobs.
 - Optional Tus resumable uploads and storage-backed HTTP `Range` downloads.
 - Independent bearer-token policies for reads and writes; both are protected by default.
 - Per-source-IP read/write rate limits with `429` responses and `Retry-After`; clients behind one NAT/proxy share the budget.
@@ -173,7 +174,7 @@ The version currently on `main` is used in production by two companies running a
 - S3 and S3-compatible object storage.
 - Runtime-selectable storage backend.
 - Automated publication of versioned Linux `amd64` and `arm64` container images to GHCR, with architecture-specific and multi-architecture tags; the current `v0.1.0` baseline predates Docker distribution.
-- Automated standalone Linux `amd64` and `arm64` release binaries with SHA-256 checksums; the current `v0.1.0` baseline contains the `amd64` binary only.
+- Automated standalone Linux `amd64` and `arm64` Core and worker release binaries with SHA-256 checksums; the current `v0.1.0` baseline predates worker binaries.
 - Optional public base URL generation.
 - Configurable Cache-Control with a 60-second default lifetime.
 - JSON error responses.
@@ -198,10 +199,12 @@ The default `images` feature preserves the complete HTTP API and is the supporte
 cargo build --release --locked
 cargo build --release --locked --no-default-features
 cargo build --release --locked --no-default-features --features worker-protocol
+cargo build --release --locked --no-default-features --features workers
 cargo build --release --locked --no-default-features --features all
+cargo build --release --locked --package worker-runtime --bin image-worker
 ```
 
-The no-image builds expose health/readiness, optional metrics, and the generic durable internal job catalog; image routes and local image processing are excluded. The `worker-protocol` feature includes versioned worker/job data types, but does not yet provide remote worker transport or dispatch. See [Architecture](docs/architecture.md#cargo-workspace-and-features).
+Core-only builds expose health/readiness, optional metrics, and the generic durable internal job catalog. The `images` feature includes the image API and in-process image processor. The `workers` feature includes the image API and authenticated Core worker-dispatch endpoints, without linking `processor-image`; in this worker-only build, configure `IMAGE_WORKERS_ENABLED=true` and run `image-worker` separately. Combining `images,workers` enables in-process fallback as well. Build the separate `image-worker` executable from `worker-runtime`. See [Architecture](docs/architecture.md#cargo-workspace-and-features) and [Background Jobs](docs/jobs.md#remote-image-worker-dispatch).
 
 ## API Overview
 
@@ -374,7 +377,7 @@ flowchart TB
     PROTOCOL -. "future transport may use these types" .-> REMOTE
 ```
 
-The solid paths show implemented components. The scheduler persists and dispatches `image.processing` jobs in-process, alongside storage inventory, mutation recovery, verification, maintenance, and read-only policy audit queues when storage usage is enabled. Dashed paths show the planned worker registry, UDS/gRPC transport, and remote worker runtime. `worker-protocol` provides versioned data types only.
+Core persists `image.processing` jobs and can dispatch them to the separate `image-worker` process when the `workers` feature is enabled. Local workers use an owner-only Unix-domain socket; workers on other hosts can use the Core HTTP listener. The worker retrieves staged source from Core and writes its result directly to shared storage staging. Core then queues a backend copy job and a dependent verification/cleanup job; image bytes do not pass through Core for final publication. With the `image-inprocess` feature compiled, Core can use its local processor when no compatible worker is available; a worker-only build requires a worker. Synchronous `/api/images/...` requests can also use the worker and wait for completion before replying. The same scheduler handles storage inventory, mutation recovery, verification, maintenance, and read-only policy audit queues when storage usage is enabled. Video and other processor workers are future extensions.
 
 The core rule is simple:
 
@@ -411,6 +414,15 @@ IMAGE_BACKGROUND_WINDOW_UTC
 IMAGE_JOB_RETENTION_DAYS
 IMAGE_ASYNC_MAX_JOBS
 IMAGE_ASYNC_MAX_STAGED_BYTES
+IMAGE_WORKERS_ENABLED
+IMAGE_WORKER_AUTH_TOKEN
+IMAGE_WORKER_ASSIGNMENT_TIMEOUT_SECONDS
+IMAGE_WORKER_PENDING_CAPACITY
+IMAGE_WORKER_SOCKET_PATH
+IMAGE_WORKER_CORE_URL
+IMAGE_WORKER_CORE_SOCKET
+IMAGE_WORKER_ID
+IMAGE_WORKER_MAX_IN_FLIGHT
 IMAGE_STORAGE_USAGE_ENABLED
 IMAGE_STORAGE_CATALOG_DB_PATH
 IMAGE_STORAGE_INVENTORY_INTERVAL_SECONDS
@@ -458,6 +470,11 @@ See [Configuration](docs/configuration.md).
 - [Security](docs/security.md) — current safeguards, trust boundaries, and production security considerations.
 - [Deployment](docs/deployment.md) — running from source, release builds, storage configuration, and production deployment guidance.
 - [Tenant Partitioning](docs/tenant-partitioning.md) — using one customer-dedicated instance behind a multi-tenant ERP, namespace examples, and security boundaries.
+- [Threat Model](docs/threat-model.md) — assets, trust boundaries, rate-limit identity, and current security limitations.
+- [Performance Engineering](docs/performance-engineering.md) — how to interpret and reproduce exploratory benchmark results.
+- [Reliability and Recovery](docs/reliability.md) — current recovery behavior, backup/restore guidance, failure windows, and operational gaps.
+- [Architecture Evolution](docs/architecture-evolution.md) — processor boundaries, compatibility, and criteria for future scaling changes.
+- [Architecture Decision Records](docs/adr/README.md) — decisions, alternatives, consequences, and revisit conditions.
 - [Performance Benchmarks](bench/README.md) — how to run the local and capacity benchmark harnesses, interpret results, and review exploratory measurements.
 - [Roadmap](ROADMAP.md) — storage evolution, processing profiles, configuration, observability, and future architecture.
 
@@ -470,7 +487,8 @@ Implemented capabilities are listed above and documented in the linked guides. R
 - More image operations; profiles already apply input/output limits and maximum output dimensions by namespace. Future per-namespace policy work means auth, formats, slot limits, storage routing, quotas, and retention.
 - Distributed rate limiting and per-namespace quotas; current rate limits are in-memory per process.
 - OpenTelemetry and image-processing/storage metrics; current `/metrics` covers HTTP request counts, HTTP duration, and rate-limited requests only.
-- Remote worker dispatch and direct-to-object-storage uploads.
+- Mutual TLS and cross-Core worker coordination; local workers use UDS and remote workers currently use a trusted private HTTP network.
+- Direct-to-object-storage uploads.
 - Persistent metadata, deduplication, content addressing, and storage migration tooling.
 - Structured configuration files and a command-line configuration interface.
 

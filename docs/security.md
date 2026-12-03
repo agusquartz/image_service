@@ -26,12 +26,17 @@ The service includes several defensive measures:
 - `X-Content-Type-Options: nosniff` on image responses.
 - Required bearer-token protection for reads and writes by default; each policy can be explicitly set to `none`.
 - Per-source-IP read/write rate limits with a `429` response and `Retry-After`.
+- The limiter keys requests by TCP peer IP; it does not use browser/device
+  fingerprints, and users behind one CGNAT or proxy egress share the budget.
+  Forwarded-IP headers are not trusted. See the [Threat Model](threat-model.md)
+  for fallback behavior and deployment implications.
 - Server-generated request IDs and structured JSON request logs.
 - An optional Prometheus metrics endpoint protected by the API key by default.
+- Optional internal worker routes protected by a separate worker bearer token; local worker access can be limited to an owner-only Unix socket.
 
-CI validates the Rust dependency graph with `cargo-deny`, scans the built runtime
-image for fixed Critical and High vulnerabilities with Trivy, and stores an
-SPDX JSON SBOM for that exact image as a temporary Actions artifact. Workflow
+CI validates the Rust dependency graph with `cargo-deny`, scans the built Core
+and worker images for fixed Critical and High vulnerabilities with Trivy, and
+stores an SPDX JSON SBOM for each exact image as a temporary Actions artifact. Workflow
 actions are pinned to commit SHAs and Dependabot checks Cargo and Actions updates
 weekly. Details, limits, and exception handling are in the repository
 [Security Policy](../SECURITY.md#automated-supply-chain-checks).
@@ -88,6 +93,32 @@ access-controlled storage. Accepted jobs can survive process restarts only
 when both are persistent; staging objects are removed after terminal
 completion or during orphan cleanup at startup. The API does not expose a
 general job listing or cancellation endpoint.
+
+### Worker control plane
+
+Worker dispatch is disabled by default. Enabling it requires
+`IMAGE_WORKERS_ENABLED=true`, the `workers` Cargo feature, and a separate
+`IMAGE_WORKER_AUTH_TOKEN`; this token is not the public API key. In local UDS
+mode, Core creates the socket with mode `0600` and the Unix listener exposes
+only worker control routes. Keep the socket directory private and share only
+that directory with worker containers. In TCP mode, the worker routes are
+served on the Core listener, so restrict reachability to trusted workers or a
+TLS-terminating private proxy. Worker endpoints bypass the public per-IP rate
+limiter because they authenticate with the separate worker token and use one
+of these private transports.
+
+Workers are trusted code within the deployment boundary: a worker can read
+staged image input and write processing output for its assigned jobs under the
+reserved `__image_worker_results/` prefix. Core checks the token,
+assignment/job/generation match, assigned storage key, SHA-256 metadata syntax,
+reported WebP media type and dimensions, and configured byte/dimension limits.
+Core does not download and independently hash the output; it trusts the worker
+and confirms backend copy success plus matching destination/staging byte lengths
+before deleting temporary output. Core owns the durable job record and queues
+the final copy and separate verify/delete steps. Treat workers and their
+storage credentials as trusted deployment components. The
+current shared bearer token is not mutual TLS, and remote TCP mode should not
+be exposed to the public internet.
 
 Storage usage reporting is opt-in through `IMAGE_STORAGE_USAGE_ENABLED`. When
 enabled, all `/api/storage/*` usage, view-count, reconciliation, and audit endpoints always

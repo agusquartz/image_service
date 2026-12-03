@@ -563,7 +563,12 @@ Synchronous uploads reserve the smaller of their effective input limit and the m
 The service initializes a SQLite/WAL database for durable jobs. The database
 is required and is not controlled by an enable/disable setting. The explicit
 `/api/image-jobs/...` API stages an upload and queues image processing; normal
-`/api/images/...` operations remain synchronous. Storage inventory, mutation
+`/api/images/...` operations remain synchronous. If Core is built with the
+`workers` feature and `IMAGE_WORKERS_ENABLED=true`, it can wait for a separate
+worker to process these requests before returning the response. With
+`image-inprocess` also compiled, Core can fall back to local processing when no
+worker is available; a worker-only build requires an available worker.
+Storage inventory, mutation
 recovery, image verification, maintenance, and read-only policy audit handlers
 are registered when `IMAGE_STORAGE_USAGE_ENABLED=true`.
 
@@ -620,9 +625,14 @@ current concurrency limit bounds in-flight background handlers; a running
 handler must checkpoint and keep each unit reasonably small. Finer CPU/IO
 quotas and per-queue policies can be added as job types are introduced. SQLite is intended
 for one Core instance on persistent local storage; do not put its WAL files on
-NFS/SMB or share one SQLite file between Core replicas. Remote workers, when
-implemented, will use the same durable job identity and leases; clients do not
-choose local versus remote execution.
+NFS/SMB or share one SQLite file between Core replicas. Optional remote workers
+use the same Core-owned durable job identity and lease; clients do not choose
+local versus remote execution. Core and worker must share the configured image
+storage backend so workers can write per-attempt results under the reserved
+`__image_worker_results/` prefix. Core publishes with a backend copy, then a
+dependent job verifies object lengths and deletes the temporary result. See
+[Background Jobs](jobs.md#remote-image-worker-dispatch) for Core and worker
+environment variables and recovery behavior.
 
 ### Storage usage catalog
 
