@@ -2,7 +2,7 @@ use bytes::Bytes;
 use opendal::Operator;
 use processor_contract::{ProcessingError, ProcessingRequest, Processor};
 use processor_image::ImageProcessor;
-use reqwest::{Client, StatusCode, Url};
+use reqwest::{Client, StatusCode, Url, tls};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, env, error::Error, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinSet};
@@ -18,6 +18,9 @@ struct WorkerConfig {
     token: String,
     worker_id: String,
     max_in_flight: u32,
+    heartbeat_interval_seconds: u64,
+    ca_certificate: Option<Vec<u8>>,
+    client_identity: Option<Vec<u8>>,
 }
 
 #[tokio::main]
@@ -35,6 +38,13 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut client_builder = Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(360));
+    if let Some(certificate) = &config.ca_certificate {
+        client_builder =
+            client_builder.add_root_certificate(tls::Certificate::from_pem(certificate)?);
+    }
+    if let Some(identity) = &config.client_identity {
+        client_builder = client_builder.identity(tls::Identity::from_pem(identity)?);
+    }
     if let Some(path) = &config.core_socket {
         #[cfg(unix)]
         {
@@ -67,6 +77,11 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         let shutdown = shutdown_rx.clone();
         workers.spawn(async move { poll_loop(client, config, processor, storage, shutdown).await });
     }
+    let heartbeat_client = client.clone();
+    let heartbeat_config = config.clone();
+    workers.spawn(async move {
+        heartbeat_loop(heartbeat_client, heartbeat_config, shutdown_rx).await;
+    });
 
     tokio::select! {
         signal_result = &mut signal => signal_result??,
@@ -110,6 +125,7 @@ impl WorkerConfig {
         if !matches!(core_url.scheme(), "http" | "https") {
             return Err("IMAGE_WORKER_CORE_URL must use http or https".into());
         }
+        validate_core_url(&core_url)?;
         if !core_url.path().ends_with('/') {
             let path = format!("{}/", core_url.path());
             core_url.set_path(&path);
@@ -128,13 +144,83 @@ impl WorkerConfig {
         if max_in_flight == 0 || max_in_flight > 1024 {
             return Err("IMAGE_WORKER_MAX_IN_FLIGHT must be between 1 and 1024".into());
         }
+        let heartbeat_interval_seconds = env::var("IMAGE_WORKER_HEARTBEAT_INTERVAL_SECONDS")
+            .unwrap_or_else(|_| "10".to_string())
+            .parse::<u64>()?;
+        if !(1..=60).contains(&heartbeat_interval_seconds) {
+            return Err("IMAGE_WORKER_HEARTBEAT_INTERVAL_SECONDS must be between 1 and 60".into());
+        }
+        let ca_certificate_path = optional_path("IMAGE_WORKER_TLS_CA_CERT_PATH");
+        let client_certificate_path = optional_path("IMAGE_WORKER_TLS_CLIENT_CERT_PATH");
+        let client_key_path = optional_path("IMAGE_WORKER_TLS_CLIENT_KEY_PATH");
+        if client_certificate_path.is_some() != client_key_path.is_some() {
+            return Err("configure both IMAGE_WORKER_TLS_CLIENT_CERT_PATH and IMAGE_WORKER_TLS_CLIENT_KEY_PATH".into());
+        }
+        if (ca_certificate_path.is_some()
+            || client_certificate_path.is_some()
+            || client_key_path.is_some())
+            && core_url.scheme() != "https"
+        {
+            return Err(
+                "worker TLS certificate settings require an https IMAGE_WORKER_CORE_URL".into(),
+            );
+        }
+        let ca_certificate = ca_certificate_path.map(std::fs::read).transpose()?;
+        let client_identity = match (client_certificate_path, client_key_path) {
+            (Some(certificate), Some(key)) => {
+                let mut identity = std::fs::read(certificate)?;
+                identity.extend_from_slice(b"\n");
+                identity.extend_from_slice(&std::fs::read(key)?);
+                Some(identity)
+            }
+            _ => None,
+        };
         Ok(Self {
             core_url,
             core_socket,
             token,
             worker_id,
             max_in_flight,
+            heartbeat_interval_seconds,
+            ca_certificate,
+            client_identity,
         })
+    }
+}
+
+fn optional_path(name: &str) -> Option<PathBuf> {
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn validate_core_url(url: &Url) -> Result<(), Box<dyn Error + Send + Sync>> {
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "IMAGE_WORKER_CORE_URL must not contain credentials, a query, or a fragment".into(),
+        );
+    }
+    if url.scheme() == "https" {
+        return Ok(());
+    }
+    let loopback = url.host_str().is_some_and(|host| {
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        host == "localhost"
+            || host.ends_with(".localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    });
+    if loopback {
+        Ok(())
+    } else {
+        Err("remote IMAGE_WORKER_CORE_URL must use https; plain http is allowed only for loopback development".into())
     }
 }
 
@@ -149,6 +235,7 @@ async fn register_until_ready(
         capabilities: vec![WorkerCapability::Image],
         max_in_flight: config.max_in_flight,
     };
+    let mut failures = 0_u32;
     loop {
         let response = client
             .post(config.core_url.join("internal/workers/register")?)
@@ -157,14 +244,19 @@ async fn register_until_ready(
             .send()
             .await;
         match response {
-            Ok(response) if response.status().is_success() => return Ok(()),
+            Ok(response) if response.status().is_success() => {
+                tracing::info!(worker_id = %config.worker_id, "worker registered with Core");
+                return Ok(());
+            }
             Ok(response) => {
                 tracing::warn!(status = %response.status(), "Core has not accepted worker registration; retrying")
             }
             Err(error) => tracing::warn!(%error, "cannot reach Core to register worker; retrying"),
         }
+        let delay = retry_delay(failures, &config.worker_id);
+        failures = failures.saturating_add(1);
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+            _ = tokio::time::sleep(delay) => {},
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     return Err("worker shutdown requested before registration".into());
@@ -188,6 +280,7 @@ async fn poll_loop(
             return;
         }
     };
+    let mut failures = 0_u32;
     loop {
         if *shutdown.borrow() {
             return;
@@ -201,16 +294,45 @@ async fn poll_loop(
             response = poll.send() => response,
         };
         let response = match response {
-            Ok(response) if response.status() == StatusCode::NO_CONTENT => continue,
-            Ok(response) if response.status().is_success() => response,
+            Ok(response) if response.status() == StatusCode::NO_CONTENT => {
+                failures = 0;
+                continue;
+            }
+            Ok(response) if response.status() == StatusCode::UNAUTHORIZED => {
+                tracing::warn!(worker_id = %config.worker_id, "Core no longer recognizes the worker; registering again");
+                if register_until_ready(&client, &config, shutdown.clone())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                failures = 0;
+                continue;
+            }
+            Ok(response) if response.status().is_success() => {
+                failures = 0;
+                response
+            }
             Ok(response) => {
                 tracing::warn!(status = %response.status(), "Core rejected worker poll");
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(retry_delay(failures, &config.worker_id)) => {},
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() { return; }
+                    }
+                }
+                failures = failures.saturating_add(1);
                 continue;
             }
             Err(error) => {
                 tracing::warn!(%error, "worker could not poll Core");
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(retry_delay(failures, &config.worker_id)) => {},
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() { return; }
+                    }
+                }
+                failures = failures.saturating_add(1);
                 continue;
             }
         };
@@ -229,7 +351,76 @@ async fn poll_loop(
             assignment,
         )
         .await;
+        failures = 0;
     }
+}
+
+async fn heartbeat_loop(client: Client, config: WorkerConfig, mut shutdown: watch::Receiver<bool>) {
+    let heartbeat_url = match config.core_url.join("internal/workers/heartbeat") {
+        Ok(url) => url,
+        Err(error) => {
+            tracing::error!(%error, "invalid worker heartbeat URL");
+            return;
+        }
+    };
+    let mut interval =
+        tokio::time::interval(Duration::from_secs(config.heartbeat_interval_seconds));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval.tick().await;
+    let mut failures = 0_u32;
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {},
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() { return; }
+            }
+        }
+        let response = client
+            .post(heartbeat_url.clone())
+            .bearer_auth(&config.token)
+            .json(&serde_json::json!({ "worker_id": config.worker_id }))
+            .send()
+            .await;
+        match response {
+            Ok(response) if response.status().is_success() => failures = 0,
+            Ok(response) if response.status() == StatusCode::UNAUTHORIZED => {
+                tracing::warn!(worker_id = %config.worker_id, "Core no longer recognizes the worker during heartbeat; registering again");
+                if register_until_ready(&client, &config, shutdown.clone())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                failures = 0;
+            }
+            Ok(response) => {
+                tracing::warn!(status = %response.status(), "Core rejected worker heartbeat");
+                failures = failures.saturating_add(1);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "worker heartbeat could not reach Core");
+                failures = failures.saturating_add(1);
+            }
+        }
+        if failures > 0 {
+            tokio::select! {
+                _ = tokio::time::sleep(retry_delay(failures, &config.worker_id)) => {},
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() { return; }
+                }
+            }
+        }
+    }
+}
+
+fn retry_delay(failures: u32, worker_id: &str) -> Duration {
+    let exponent = failures.min(5);
+    let base_seconds = 1_u64 << exponent;
+    let jitter_bound = (base_seconds / 4).max(1);
+    let jitter = worker_id.bytes().fold(failures as u64, |value, byte| {
+        value.wrapping_mul(31).wrapping_add(byte as u64)
+    }) % jitter_bound;
+    Duration::from_secs((base_seconds + jitter).min(30))
 }
 
 async fn process_assignment(
@@ -429,5 +620,49 @@ async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(not(unix))]
     {
         tokio::signal::ctrl_c().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{retry_delay, validate_core_url};
+    use reqwest::Url;
+    use std::time::Duration;
+
+    #[test]
+    fn remote_worker_url_requires_https_but_loopback_http_is_allowed() {
+        for raw in [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://[::1]:3000",
+        ] {
+            validate_core_url(&Url::parse(raw).unwrap()).unwrap();
+        }
+        validate_core_url(&Url::parse("https://core.internal:443").unwrap()).unwrap();
+        assert!(validate_core_url(&Url::parse("http://core.internal:3000").unwrap()).is_err());
+        assert!(validate_core_url(&Url::parse("http://192.0.2.10:3000").unwrap()).is_err());
+    }
+
+    #[test]
+    fn core_url_rejects_embedded_credentials_and_query_parameters() {
+        assert!(
+            validate_core_url(&Url::parse("https://user:secret@core.internal").unwrap()).is_err()
+        );
+        assert!(
+            validate_core_url(&Url::parse("https://core.internal/?token=secret").unwrap()).is_err()
+        );
+    }
+
+    #[test]
+    fn retry_backoff_is_capped_and_varies_by_worker_identity() {
+        let capped = retry_delay(100, "worker-a");
+        assert!(capped <= Duration::from_secs(30));
+        assert!(retry_delay(0, "worker-a") >= Duration::from_secs(1));
+        let first = retry_delay(4, "worker-a");
+        let second = retry_delay(4, "worker-b");
+        assert!(first >= Duration::from_secs(16));
+        assert!(first < Duration::from_secs(20));
+        assert!(second >= Duration::from_secs(16));
+        assert!(second < Duration::from_secs(20));
     }
 }
