@@ -173,6 +173,16 @@ impl WorkerDispatcher {
         Ok(())
     }
 
+    pub(crate) async fn heartbeat(&self, worker_id: &str) -> Result<(), ApiError> {
+        let mut state = self.shared.state.lock().await;
+        let worker = state
+            .workers
+            .get_mut(worker_id)
+            .ok_or(ApiError::Unauthorized)?;
+        worker.last_seen = SystemTime::now();
+        Ok(())
+    }
+
     pub(crate) async fn next_assignment(
         &self,
         worker_id: &str,
@@ -442,6 +452,21 @@ pub(crate) async fn register_worker(
     Ok(StatusCode::NO_CONTENT)
 }
 
+pub(crate) async fn heartbeat_worker(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<WorkerPoll>,
+) -> Result<StatusCode, ApiError> {
+    if !state.worker_dispatcher.authorize(&headers) {
+        return Err(ApiError::Unauthorized);
+    }
+    state
+        .worker_dispatcher
+        .heartbeat(&request.worker_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(crate) async fn poll_worker(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -631,6 +656,49 @@ mod tests {
         assert_eq!(processed.reference.size_bytes, Some(output.len() as u64));
         assert_eq!(processed.metadata["width"], 1);
         assert_eq!(processed.metadata["height"], 1);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_refreshes_worker_liveness_and_unknown_workers_are_rejected() {
+        let dispatcher = WorkerDispatcher::new(true, Some("secret".into()), 5, 2);
+        assert!(matches!(
+            dispatcher.heartbeat("missing-worker").await,
+            Err(ApiError::Unauthorized)
+        ));
+        dispatcher.register(registration("image-1")).await.unwrap();
+        {
+            let mut state = dispatcher.shared.state.lock().await;
+            state.workers.get_mut("image-1").unwrap().last_seen =
+                SystemTime::now() - Duration::from_secs(10);
+        }
+        dispatcher.heartbeat("image-1").await.unwrap();
+
+        let task_dispatcher = dispatcher.clone();
+        let dispatch = tokio::spawn(async move {
+            task_dispatcher
+                .dispatch_image(
+                    "job-1",
+                    4,
+                    "__image_worker_results/job-1/4/worker.webp",
+                    request(),
+                )
+                .await
+        });
+        let assignment = dispatcher
+            .next_assignment("image-1")
+            .await
+            .unwrap()
+            .unwrap();
+        let output = valid_webp();
+        dispatcher
+            .complete(
+                "image-1",
+                &assignment.assignment_id,
+                metadata(&assignment, &output),
+            )
+            .await
+            .unwrap();
+        assert!(dispatch.await.unwrap().unwrap().is_some());
     }
 
     #[tokio::test]

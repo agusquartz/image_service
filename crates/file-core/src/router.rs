@@ -11,7 +11,9 @@ use crate::storage_usage::{
     request_reconciliation, start_policy_audit,
 };
 #[cfg(feature = "workers")]
-use crate::worker_dispatch::{get_worker_input, poll_worker, post_worker_result, register_worker};
+use crate::worker_dispatch::{
+    get_worker_input, heartbeat_worker, poll_worker, post_worker_result, register_worker,
+};
 #[cfg(feature = "image-api")]
 use crate::{
     config::MULTIPART_OVERHEAD_BYTES,
@@ -75,6 +77,7 @@ pub fn build_router(state: AppState) -> Router {
     if state.worker_dispatcher.enabled() && state.worker_socket_path.is_none() {
         router = router
             .route("/internal/workers/register", post(register_worker))
+            .route("/internal/workers/heartbeat", post(heartbeat_worker))
             .route("/internal/workers/next", post(poll_worker))
             .route(
                 "/internal/workers/jobs/{assignment_id}/input",
@@ -171,6 +174,7 @@ pub fn build_router(state: AppState) -> Router {
 pub(crate) fn build_worker_socket_router(state: AppState) -> Router {
     Router::new()
         .route("/internal/workers/register", post(register_worker))
+        .route("/internal/workers/heartbeat", post(heartbeat_worker))
         .route("/internal/workers/next", post(poll_worker))
         .route(
             "/internal/workers/jobs/{assignment_id}/input",
