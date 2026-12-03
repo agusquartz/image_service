@@ -1,0 +1,33 @@
+FROM rust:1.100-bookworm AS builder
+
+WORKDIR /app
+
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY crates ./crates
+
+RUN cargo build --release --locked --package worker-runtime --bin image-worker \
+    && mkdir -p /run/image-worker /var/lib/image-storage \
+    && chown 65532:65532 /run/image-worker /var/lib/image-storage
+
+FROM scratch AS binary
+
+COPY --from=builder /app/target/release/image-worker /image-worker
+COPY --from=builder --chown=65532:65532 /run/image-worker /run/image-worker
+
+FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
+
+ARG BUILD_VERSION=dev
+
+LABEL org.opencontainers.image.source="https://github.com/agusquartz/image_service" \
+      org.opencontainers.image.title="Image Processing Worker" \
+      org.opencontainers.image.description="Image processing capability worker for the file infrastructure Core" \
+      org.opencontainers.image.version="${BUILD_VERSION}"
+
+COPY --from=builder /app/target/release/image-worker /image-worker
+COPY --from=builder --chown=65532:65532 /var/lib/image-storage /var/lib/image-storage
+COPY --from=builder --chown=65532:65532 /run/image-worker /run/image-worker
+ENV IMAGE_STORAGE_ROOT=/var/lib/image-storage
+VOLUME ["/var/lib/image-storage"]
+
+ENTRYPOINT ["/image-worker"]

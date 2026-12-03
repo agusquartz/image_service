@@ -1,5 +1,9 @@
-#[cfg(feature = "images")]
+#[cfg(feature = "workers")]
+use crate::config::max_configured_output_bytes;
+#[cfg(feature = "image-api")]
 use crate::storage_usage::StorageCatalog;
+#[cfg(feature = "workers")]
+use crate::worker_dispatch::WorkerDispatcher;
 use crate::{
     config::{
         AppConfig, AuthRequirement, ProcessingPolicy, ProcessingProfile,
@@ -8,7 +12,7 @@ use crate::{
     observability::HttpMetrics,
     rate_limit::RateLimiter,
 };
-#[cfg(feature = "images")]
+#[cfg(feature = "image-api")]
 use crate::{
     config::{UPLOAD_BUDGET_UNIT_BYTES, estimate_processing_memory_bytes},
     error::ApiError,
@@ -17,10 +21,10 @@ use crate::{
 
 use job_scheduler::{ActivityTracker, DailyUtcWindow, JobScheduler, SchedulerConfig};
 use opendal::Operator;
-#[cfg(feature = "images")]
+#[cfg(feature = "image-inprocess")]
 use processor_contract::Processor;
 
-#[cfg(feature = "images")]
+#[cfg(feature = "image-api")]
 use std::hash::{Hash, Hasher};
 use std::{
     collections::HashMap,
@@ -30,25 +34,25 @@ use std::{
     },
 };
 
-#[cfg(feature = "images")]
+#[cfg(feature = "image-api")]
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 /// Keeps admission capacity reserved while the compressed source remains in memory.
-#[cfg(feature = "images")]
+#[cfg(feature = "image-api")]
 pub(crate) struct UploadAdmission {
     _slot: OwnedSemaphorePermit,
     _body_budget: Vec<OwnedSemaphorePermit>,
     body_budget_units: u32,
 }
 
-#[cfg(feature = "images")]
+#[cfg(feature = "image-api")]
 const STAGED_UPLOAD_BUFFER_RESERVATION_BYTES: usize = 5 * 1024 * 1024;
 
-#[cfg(feature = "images")]
+#[cfg(feature = "image-api")]
 const UPLOAD_PROCESSING_BUSY_MESSAGE: &str =
     "Upload processing capacity is temporarily busy; retry later.";
 
-#[cfg(feature = "images")]
+#[cfg(feature = "image-api")]
 pub(crate) struct BackgroundReadAdmission {
     _body_budget: OwnedSemaphorePermit,
 }
@@ -84,7 +88,7 @@ pub struct AppState {
     pub async_image_max_bytes: u64,
 
     /// Persistent object usage snapshot; disabled unless explicitly enabled.
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub storage_catalog: Option<StorageCatalog>,
 
     pub storage_usage_enabled: bool,
@@ -100,51 +104,57 @@ pub struct AppState {
     pub storage_operator: Operator,
 
     /// Backend-independent image repository.
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub store: ImageStore,
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub image_jobs: Arc<Semaphore>,
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     image_downloads: Arc<Semaphore>,
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     image_processing_memory: Arc<Semaphore>,
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub max_decode_dimension: u32,
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub max_decode_allocation_bytes: u64,
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub processing_memory_budget_bytes: u64,
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-inprocess")]
     pub image_processor: Arc<dyn Processor>,
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "workers")]
+    pub worker_dispatcher: WorkerDispatcher,
+
+    #[cfg(feature = "workers")]
+    pub worker_socket_path: Option<std::path::PathBuf>,
+
+    #[cfg(feature = "image-api")]
     upload_slots: Arc<Semaphore>,
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     upload_body_budget: Arc<Semaphore>,
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub upload_memory_threshold_bytes: usize,
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     async_resource_locks: Arc<Vec<Mutex<()>>>,
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub upload_read_timeout_seconds: u64,
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub resumable_uploads_enabled: bool,
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub resumable_upload_ttl_seconds: u64,
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub resumable_upload_max_chunk_bytes: usize,
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     download_stream_chunk_bytes: usize,
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub resumable_upload_db_path: std::path::PathBuf,
 
     pub max_source_bytes: usize,
@@ -153,6 +163,9 @@ pub struct AppState {
     /// Axum uses this for its outer request-body limit; the selected policy
     /// still enforces the narrower per-namespace image limit.
     pub max_request_source_bytes: usize,
+
+    #[cfg(feature = "workers")]
+    pub max_request_output_bytes: usize,
 
     pub max_output_bytes: usize,
 
@@ -208,7 +221,15 @@ impl AppState {
                 ..SchedulerConfig::default()
             },
         )?;
-        #[cfg(feature = "images")]
+        #[cfg(not(feature = "workers"))]
+        if config.workers_enabled {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "IMAGE_WORKERS_ENABLED=true requires compiling with the `workers` feature",
+            )
+            .into());
+        }
+        #[cfg(feature = "image-api")]
         let storage_catalog = if config.storage_usage_enabled {
             Some(
                 StorageCatalog::open(&config.storage_catalog_path)
@@ -223,7 +244,7 @@ impl AppState {
             job_scheduler,
             async_image_max_jobs: config.async_image_max_jobs,
             async_image_max_bytes: config.async_image_max_bytes,
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-api")]
             storage_catalog,
             storage_usage_enabled: config.storage_usage_enabled,
             storage_inventory_interval_seconds: config.storage_inventory_interval_seconds,
@@ -232,59 +253,77 @@ impl AppState {
 
             storage_operator: operator.clone(),
 
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-api")]
             store: ImageStore::new(operator),
 
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-api")]
             image_jobs: Arc::new(Semaphore::new(config.max_concurrency)),
 
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-api")]
             image_downloads: Arc::new(Semaphore::new(config.max_downloads_in_flight)),
 
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-api")]
             image_processing_memory: Arc::new(Semaphore::new(
                 (config.processing_memory_budget_bytes / UPLOAD_BUDGET_UNIT_BYTES as u64) as usize,
             )),
 
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-api")]
             max_decode_dimension: config.max_decode_dimension,
 
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-api")]
             max_decode_allocation_bytes: config.max_decode_allocation_bytes,
 
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-api")]
             processing_memory_budget_bytes: config.processing_memory_budget_bytes,
 
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-inprocess")]
             image_processor: Arc::new(processor_image::ImageProcessor),
 
-            #[cfg(feature = "images")]
+            #[cfg(feature = "workers")]
+            worker_dispatcher: WorkerDispatcher::new(
+                config.workers_enabled,
+                config.worker_auth_token.clone(),
+                config.worker_assignment_timeout_seconds,
+                config.worker_pending_capacity,
+            ),
+
+            #[cfg(feature = "workers")]
+            worker_socket_path: config.worker_socket_path.clone(),
+
+            #[cfg(feature = "image-api")]
             upload_slots: Arc::new(Semaphore::new(config.max_uploads_in_flight)),
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-api")]
             upload_body_budget: Arc::new(Semaphore::new(
                 config.upload_memory_budget_bytes / UPLOAD_BUDGET_UNIT_BYTES,
             )),
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-api")]
             upload_memory_threshold_bytes: config.upload_memory_threshold_bytes,
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-api")]
             async_resource_locks: Arc::new((0..256).map(|_| Mutex::new(())).collect()),
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-api")]
             upload_read_timeout_seconds: config.upload_read_timeout_seconds,
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-api")]
             resumable_uploads_enabled: config.resumable_uploads_enabled,
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-api")]
             resumable_upload_ttl_seconds: config.resumable_upload_ttl_seconds,
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-api")]
             resumable_upload_max_chunk_bytes: config.resumable_upload_max_chunk_bytes,
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-api")]
             download_stream_chunk_bytes: config.download_stream_chunk_bytes,
-            #[cfg(feature = "images")]
+            #[cfg(feature = "image-api")]
             resumable_upload_db_path: config.job_database_path.clone(),
 
             max_source_bytes: config.max_source_bytes,
 
             max_request_source_bytes: max_configured_input_bytes(
                 config.max_source_bytes,
+                &config.processing_profiles,
+                &config.namespace_profiles,
+            ),
+
+            #[cfg(feature = "workers")]
+            max_request_output_bytes: max_configured_output_bytes(
+                config.max_output_bytes,
                 &config.processing_profiles,
                 &config.namespace_profiles,
             ),
@@ -335,7 +374,7 @@ impl AppState {
         )
     }
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub(crate) fn admit_upload(&self, max_input_bytes: usize) -> Result<UploadAdmission, ApiError> {
         reserve_upload(
             self.upload_slots.clone(),
@@ -344,7 +383,7 @@ impl AppState {
         )
     }
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub(crate) fn admit_transfer_upload(
         &self,
         max_input_bytes: usize,
@@ -358,7 +397,7 @@ impl AppState {
 
     /// Extends the receive-buffer reservation to cover the full staged source
     /// before loading it for processing.
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub(crate) fn reserve_staged_source(
         &self,
         admission: &mut UploadAdmission,
@@ -367,7 +406,7 @@ impl AppState {
         extend_upload_reservation(self.upload_body_budget.clone(), admission, source_bytes)
     }
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub(crate) fn processing_memory_units_for(
         &self,
         output_width: u32,
@@ -395,7 +434,7 @@ impl AppState {
         Ok(units as u32)
     }
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-inprocess")]
     pub(crate) async fn admit_image_processing(
         &self,
         output_width: u32,
@@ -411,7 +450,7 @@ impl AppState {
             })
     }
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub(crate) fn try_admit_image_processing(
         &self,
         output_width: u32,
@@ -428,7 +467,7 @@ impl AppState {
             })
     }
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub(crate) fn try_admit_image_download(&self) -> Result<OwnedSemaphorePermit, ApiError> {
         self.image_downloads
             .clone()
@@ -440,12 +479,12 @@ impl AppState {
             })
     }
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub(crate) fn download_stream_chunk_bytes(&self) -> usize {
         self.download_stream_chunk_bytes
     }
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub(crate) fn admit_staging_upload(&self) -> Result<UploadAdmission, ApiError> {
         reserve_upload(
             self.upload_slots.clone(),
@@ -454,7 +493,7 @@ impl AppState {
         )
     }
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub(crate) fn async_resource_lock(&self, namespace: &str, resource_id: &str) -> &Mutex<()> {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         namespace.hash(&mut hasher);
@@ -463,7 +502,7 @@ impl AppState {
         &self.async_resource_locks[index]
     }
 
-    #[cfg(feature = "images")]
+    #[cfg(feature = "image-api")]
     pub(crate) fn admit_background_read(
         &self,
         bytes: usize,
@@ -483,7 +522,7 @@ impl AppState {
     }
 }
 
-#[cfg(feature = "images")]
+#[cfg(feature = "image-api")]
 fn reserve_upload(
     upload_slots: Arc<Semaphore>,
     upload_body_budget: Arc<Semaphore>,
@@ -504,7 +543,7 @@ fn reserve_upload(
     })
 }
 
-#[cfg(feature = "images")]
+#[cfg(feature = "image-api")]
 fn extend_upload_reservation(
     upload_body_budget: Arc<Semaphore>,
     admission: &mut UploadAdmission,
@@ -541,7 +580,7 @@ mod lifecycle_tests {
     }
 }
 
-#[cfg(all(test, feature = "images"))]
+#[cfg(all(test, feature = "image-api"))]
 mod tests {
     use super::*;
     use crate::{config::UPLOAD_BUDGET_UNIT_BYTES, error::ApiError};

@@ -141,7 +141,10 @@ pub async fn observe_request(
     let started = Instant::now();
     let rate_class = classify_request(&method, &path);
 
-    let response = if path == "/health" || path.starts_with("/health/") {
+    let response = if path == "/health"
+        || path.starts_with("/health/")
+        || path.starts_with("/internal/workers/")
+    {
         next.run(request).await
     } else {
         let identity = client_identity(&request, state.api_key.as_deref());

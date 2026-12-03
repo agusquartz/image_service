@@ -7,8 +7,11 @@ publish = false
 
 [features]
 default = ["images"]
-images = ["dep:image", "dep:processor-image", "dep:base64"]
+image-api = ["dep:image", "dep:base64"]
+image-inprocess = ["image-api", "dep:processor-image"]
+images = ["image-inprocess"]
 worker-protocol = ["dep:worker-protocol"]
+workers = ["image-api", "dep:worker-protocol"]
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
@@ -26,6 +29,7 @@ subtle = "2.6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4"] }
+hex = "0.4"
 processor-contract = { path = "../processor-contract" }
 processor-image = { path = "../processor-image", optional = true }
 worker-protocol = { path = "../worker-protocol", optional = true }
@@ -34,3 +38,4 @@ rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+processor-image = { path = "../processor-image" }
