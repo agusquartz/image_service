@@ -116,10 +116,77 @@ run as UID 65532, matching the socket's owner-only permissions. This volume
 contains only the socket, not the Core's SQLite data or image storage.
 
 For a worker on another host, leave `IMAGE_WORKER_SOCKET_PATH` unset and set
-`IMAGE_WORKER_CORE_URL` on the worker, for example `http://image-core:3000`.
-Set `IMAGE_BIND=0.0.0.0:3000` on Core if needed and restrict the control API to
-a private network or a trusted TLS proxy. This mode uses the same shared bearer
-token over HTTP.
+`IMAGE_WORKER_CORE_URL` on the worker to the HTTPS URL of a trusted TLS proxy.
+The worker verifies the server certificate and hostname by default. For a
+private CA, set `IMAGE_WORKER_TLS_CA_CERT_PATH`. To require mutual TLS at the
+proxy, configure `IMAGE_WORKER_TLS_CLIENT_CERT_PATH` and
+`IMAGE_WORKER_TLS_CLIENT_KEY_PATH` on the worker and configure the proxy to
+validate that client certificate. Core's plain HTTP listener must be reachable
+only from the proxy on a private interface. `IMAGE_WORKER_AUTH_TOKEN` remains
+required as a second application-level check. Remote worker URLs using plain
+HTTP are rejected; loopback HTTP is allowed for development and smoke tests.
+
+The worker sends liveness heartbeats while assignments run and uses capped
+backoff when Core is unreachable. It re-registers after Core restarts. Set
+`IMAGE_WORKER_HEARTBEAT_INTERVAL_SECONDS` lower than Core's
+`IMAGE_WORKER_ASSIGNMENT_TIMEOUT_SECONDS` so a healthy worker does not appear
+stale. Heartbeats do not extend the assignment deadline; configure the Core
+timeout to cover expected processing time and network delays.
+
+When the same hostname also serves public image requests, restrict only the
+worker control paths (`/internal/workers/*`) to the VPN or worker network. Keep
+`/api/images/*` and other intended public routes under their normal access
+policy. Core still checks `IMAGE_WORKER_AUTH_TOKEN`; the proxy network rule is
+an additional boundary. The examples below use `10.20.0.0/16` as a placeholder:
+replace it with the actual source range workers use to reach the proxy.
+
+Caddy example:
+
+```caddyfile
+api.example.com {
+    route {
+        @worker_outside_vpn {
+            path /internal/workers/*
+            not remote_ip 10.20.0.0/16
+        }
+        respond @worker_outside_vpn "Forbidden" 403
+        reverse_proxy 127.0.0.1:3000
+    }
+}
+```
+
+Nginx example:
+
+```nginx
+server {
+    server_name api.example.com;
+
+    location ^~ /internal/workers/ {
+        allow 10.20.0.0/16;
+        deny all;
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+These snippets show path-level access filtering; retain your existing TLS
+certificate and renewal configuration. Caddy's `remote_ip` matches the direct
+peer. If another proxy or CDN sits in front of Caddy, configure trusted proxy
+handling before matching the client address, or enforce the restriction at the
+network firewall. Do not make an untrusted forwarded-IP header the access
+control. With local UDS configured on Core, worker control routes are not
+served on its TCP listener, so this proxy rule applies to the remote TCP mode.
+See the official [Caddy request matcher guide](https://caddyserver.com/docs/caddyfile/matchers)
+and [Nginx access module documentation](https://nginx.org/en/docs/http/ngx_http_access_module.html)
+for matcher and allow/deny behavior.
 
 Core and worker must also share the configured image-storage backend. For
 LocalFS, mount the same persistent storage volume at the configured
@@ -296,6 +363,28 @@ bash scripts/verify_phase1_phase2.sh ./TEST_IMAGE_ORIGINAL.png
 The combined script builds the Distroless service image, runs the filesystem smoke test, pulls the MinIO-compatible test image if needed, and runs the S3-compatible smoke test. Both test backends use volatile storage and clean up their containers. Set `MINIO_IMAGE` to use a different MinIO-compatible image and `IMAGE_SERVICE_IMAGE` to choose the service image tag. The individual scripts can also be run separately. GitHub Actions runs both scripts on pushes and pull requests targeting `main` or `develop`; the MinIO test still runs if the LocalFS test fails, provided the runtime image built successfully. CI uses generated fixtures and does not require the local `TEST_IMAGE_ORIGINAL.png`.
 
 Both smoke scripts also send invalid bytes to an occupied POST slot to verify the early `409 Conflict` (resource already exists) preflight, issue slot/resource DELETE while a rate-limited upload is still in progress, and cancel a separate upload. They verify that stale uploads return `409 Conflict` and cannot recreate deleted content, and that a cancelled upload leaves no stored object.
+
+### Worker transport smoke tests
+
+The worker smoke suite builds the Core without its in-process image processor
+and exercises UDS, loopback TCP, and remote HTTPS through a temporary TLS proxy
+that requires a client certificate. Each run restarts Core while the worker is
+alive, verifies that the worker registers again, then checks asynchronous and
+synchronous processing. The MinIO variant repeats the TLS worker flow with
+Core and worker sharing an ephemeral S3-compatible bucket:
+
+```bash
+cargo build --locked --no-default-features --features workers --bin image_service
+cargo build --locked --package worker-runtime --bin image-worker
+WORKER_TRANSPORT=uds bash scripts/worker_smoke_test.sh
+WORKER_TRANSPORT=tcp bash scripts/worker_smoke_test.sh
+WORKER_TRANSPORT=tls bash scripts/worker_smoke_test.sh
+bash scripts/worker_minio_smoke_test.sh
+```
+
+The TLS proxy and MinIO data are temporary and removed when the scripts exit.
+The tests validate client-to-proxy TLS/mTLS and shared storage behavior; they do
+not make Core a TLS server or provide per-job storage credentials.
 
 ## Versioned Releases
 

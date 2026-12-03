@@ -511,9 +511,13 @@ retried from staging. Processing is at least once, so the Core's target fence
 and conditional publication prevent stale attempts from replacing newer data.
 Local worker control uses HTTP over a Unix-domain socket, protected by the
 socket's owner-only filesystem permissions and a shared bearer token. Remote
-worker control uses authenticated HTTP on the Core listener and is intended
-for a trusted private network or TLS-terminating proxy. Mutual TLS, cross-Core
-coordination, shared workers serving multiple Core instances, and workers for
+workers require HTTPS and verify the server certificate; an optional client
+certificate can authenticate them to a trusted TLS proxy. The Core listener is
+plain HTTP and must be reachable only from that proxy, while the separate
+bearer token remains required. Worker heartbeats, capped reconnect backoff,
+and re-registration after Core restarts support transient failures. Native TLS
+termination in Core, per-job storage credentials, cross-Core coordination,
+shared workers serving multiple Core instances, and workers for
 video/document/blob processors remain future work.
 
 ---

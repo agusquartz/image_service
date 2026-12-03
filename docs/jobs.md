@@ -106,29 +106,43 @@ proxy timeouts should account for that, or use the durable async job endpoint
 when the HTTP request must return before processing finishes. Build Core with
 `--features workers` (or `--features all`) to enable worker dispatch. The worker
 executable requires the same `IMAGE_WORKER_AUTH_TOKEN`, a stable unique
-`IMAGE_WORKER_ID`, and `IMAGE_WORKER_MAX_IN_FLIGHT` (default `1`). Choose one
-Core connection setting:
+`IMAGE_WORKER_ID`, and `IMAGE_WORKER_MAX_IN_FLIGHT` (default `1`). It sends a
+heartbeat every `IMAGE_WORKER_HEARTBEAT_INTERVAL_SECONDS` (default `10`; valid
+range `1..=60`). Keep this interval shorter than Core's
+`IMAGE_WORKER_ASSIGNMENT_TIMEOUT_SECONDS`. Reconnection uses capped exponential
+backoff with per-worker jitter. If Core restarts and loses its in-memory worker
+registration, the worker registers again before polling. Choose one Core
+connection setting:
 
 - Same host: set `IMAGE_WORKER_SOCKET_PATH` on Core and
   `IMAGE_WORKER_CORE_SOCKET` on the worker to the same Unix socket path. Core
   creates the socket with owner-only permissions. The worker can reach only
   the internal worker routes through this socket.
-- Different host: set `IMAGE_WORKER_CORE_URL` on the worker, such as
-  `http://image-core:3000`, and leave `IMAGE_WORKER_SOCKET_PATH` unset on Core.
-  Core's TCP listener must be reachable only by trusted workers or a trusted
-  TLS-terminating proxy. This mode uses a shared bearer token, not mutual TLS.
+- Different host: set `IMAGE_WORKER_CORE_URL` on the worker to an `https://`
+  URL, and leave `IMAGE_WORKER_SOCKET_PATH` unset on Core. Plain HTTP is allowed
+  only for loopback development. The worker verifies the server certificate
+  and hostname using the system trust store; set
+  `IMAGE_WORKER_TLS_CA_CERT_PATH` to add a private CA. For mutual TLS at a
+  trusted TLS proxy, also configure both
+  `IMAGE_WORKER_TLS_CLIENT_CERT_PATH` and
+  `IMAGE_WORKER_TLS_CLIENT_KEY_PATH`. Core's plain HTTP listener should then
+  accept traffic only from that proxy on a private interface. The separate
+  `IMAGE_WORKER_AUTH_TOKEN` remains required for application authorization.
 
 UDS is the preferred local IPC path: it avoids TCP/IP routing and port exposure
 and uses filesystem permissions as an additional access boundary. It is only
 available to processes on the same host, including containers that share the
-socket directory. TCP remains available for workers on other hosts. Core and
+socket directory. TCP over verified HTTPS supports workers on other hosts. Core and
 worker must also have access to the same storage backend: share the same
 LocalFS volume/root, or configure the same S3-compatible bucket and endpoint.
 The worker needs write access to the reserved result prefix; Core needs copy,
 stat, and delete permissions there and write permissions for canonical image
 keys. Prefer limiting a worker's S3 credentials to the result prefix. The
 worker control routes bypass the public per-IP request limiter and rely on the
-worker token plus the selected private transport.
+worker token plus the selected private transport. HTTPS protects the token and
+worker payloads in transit; a client certificate lets the TLS proxy reject
+clients without a trusted worker identity before forwarding traffic. The
+current Core trusts the proxy to enforce that certificate check.
 
 Worker and Core processes handle SIGINT and SIGTERM independently. A worker
 stops polling, finishes its active assignments, then exits. If the platform
