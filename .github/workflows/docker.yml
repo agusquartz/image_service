@@ -12,6 +12,7 @@ on:
       - Cargo.lock
       - Cargo.toml
       - Dockerfile
+      - Dockerfile.worker
       - crates/**
       - src/**
 
@@ -60,7 +61,9 @@ jobs:
           context: .
           target: binary
           platforms: ${{ matrix.platform }}
-          build-args: BUILD_VERSION=pr-${{ github.event.number }}
+          build-args: |
+            BUILD_VERSION=pr-${{ github.event.number }}
+            IMAGE_SERVICE_FEATURES=all
           outputs: type=local,dest=dist/${{ matrix.arch }}
           cache-from: type=gha,scope=pr-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=pr-${{ matrix.arch }}
@@ -74,9 +77,34 @@ jobs:
           context: .
           target: runtime
           platforms: ${{ matrix.platform }}
-          build-args: BUILD_VERSION=pr-${{ github.event.number }}
+          build-args: |
+            BUILD_VERSION=pr-${{ github.event.number }}
+            IMAGE_SERVICE_FEATURES=all
           cache-from: type=gha,scope=pr-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=pr-${{ matrix.arch }}
+
+      - name: Build worker-only Core container without publishing
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          target: runtime
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            BUILD_VERSION=pr-${{ github.event.number }}
+            IMAGE_SERVICE_FEATURES=workers
+          cache-from: type=gha,scope=worker-core-pr-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=worker-core-pr-${{ matrix.arch }}
+
+      - name: Build image-worker container without publishing
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile.worker
+          target: runtime
+          platforms: ${{ matrix.platform }}
+          build-args: BUILD_VERSION=pr-${{ github.event.number }}
+          cache-from: type=gha,scope=worker-pr-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=worker-pr-${{ matrix.arch }}
 
   publish-platform-artifacts:
     name: Publish Linux ${{ matrix.arch }} artifacts
@@ -146,9 +174,21 @@ jobs:
           context: .
           target: binary
           platforms: ${{ matrix.platform }}
+          build-args: IMAGE_SERVICE_FEATURES=all
           outputs: type=local,dest=dist/${{ matrix.arch }}
           cache-from: type=gha,scope=release-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=release-${{ matrix.arch }}
+
+      - name: Build image-worker release binary
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile.worker
+          target: binary
+          platforms: ${{ matrix.platform }}
+          outputs: type=local,dest=dist/worker-${{ matrix.arch }}
+          cache-from: type=gha,scope=worker-release-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=worker-release-${{ matrix.arch }}
 
       - name: Build and publish architecture-specific image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -157,10 +197,25 @@ jobs:
           target: runtime
           platforms: ${{ matrix.platform }}
           push: true
-          build-args: BUILD_VERSION=${{ steps.release.outputs.tag }}
+          build-args: |
+            BUILD_VERSION=${{ steps.release.outputs.tag }}
+            IMAGE_SERVICE_FEATURES=all
           tags: ghcr.io/${{ github.repository }}:${{ steps.release.outputs.tag }}-linux-${{ matrix.arch }}
           cache-from: type=gha,scope=release-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=release-${{ matrix.arch }}
+
+      - name: Build and publish architecture-specific image-worker image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile.worker
+          target: runtime
+          platforms: ${{ matrix.platform }}
+          push: true
+          build-args: BUILD_VERSION=${{ steps.release.outputs.tag }}
+          tags: ghcr.io/${{ github.repository }}:worker-${{ steps.release.outputs.tag }}-linux-${{ matrix.arch }}
+          cache-from: type=gha,scope=worker-release-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=worker-release-${{ matrix.arch }}
 
       - name: Name and checksum binary
         env:
@@ -171,6 +226,15 @@ jobs:
           cd dist
           sha256sum "image_service-$RELEASE_TAG-linux-$ARCH" > "image_service-$RELEASE_TAG-linux-$ARCH.sha256"
 
+      - name: Name and checksum image-worker binary
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          install -D "dist/worker-$ARCH/image-worker" "dist/image-worker-$RELEASE_TAG-linux-$ARCH"
+          cd dist
+          sha256sum "image-worker-$RELEASE_TAG-linux-$ARCH" > "image-worker-$RELEASE_TAG-linux-$ARCH.sha256"
+
       - name: Upload binary artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -178,6 +242,8 @@ jobs:
           path: |
             dist/image_service-${{ steps.release.outputs.tag }}-linux-${{ matrix.arch }}
             dist/image_service-${{ steps.release.outputs.tag }}-linux-${{ matrix.arch }}.sha256
+            dist/image-worker-${{ steps.release.outputs.tag }}-linux-${{ matrix.arch }}
+            dist/image-worker-${{ steps.release.outputs.tag }}-linux-${{ matrix.arch }}.sha256
           if-no-files-found: error
           retention-days: 1
 
@@ -226,6 +292,14 @@ jobs:
             --tag "$IMAGE_NAME:latest" \
             "$IMAGE_NAME:$RELEASE_TAG-linux-amd64" \
             "$IMAGE_NAME:$RELEASE_TAG-linux-arm64"
+          docker buildx imagetools create \
+            --tag "$IMAGE_NAME:worker-$RELEASE_TAG" \
+            "$IMAGE_NAME:worker-$RELEASE_TAG-linux-amd64" \
+            "$IMAGE_NAME:worker-$RELEASE_TAG-linux-arm64"
+          docker buildx imagetools create \
+            --tag "$IMAGE_NAME:worker-latest" \
+            "$IMAGE_NAME:worker-$RELEASE_TAG-linux-amd64" \
+            "$IMAGE_NAME:worker-$RELEASE_TAG-linux-arm64"
 
       - name: Download release binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -250,3 +324,5 @@ jobs:
           files: |
             dist/image_service-${{ steps.release.outputs.tag }}-linux-arm64
             dist/image_service-${{ steps.release.outputs.tag }}-linux-arm64.sha256
+            dist/image-worker-${{ steps.release.outputs.tag }}-linux-arm64
+            dist/image-worker-${{ steps.release.outputs.tag }}-linux-arm64.sha256

@@ -44,8 +44,10 @@ jobs:
         run: |
           cargo check -p image_service --no-default-features --locked
           cargo check -p image_service --no-default-features --features worker-protocol --locked
+          cargo check -p image_service --no-default-features --features workers --locked
           cargo check -p image_service --no-default-features --features images --locked
           cargo check -p image_service --no-default-features --features all --locked
+          cargo check -p worker-runtime --locked
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -55,6 +57,30 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --locked
+
+  worker-dispatch:
+    name: Core and image-worker smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Install Rust
+        run: |
+          rustup update stable
+          rustup default stable
+
+      - name: Build worker-only Core and worker process
+        run: |
+          cargo build --locked --no-default-features --features workers --bin image_service
+          cargo build --locked --package worker-runtime --bin image-worker
+
+      - name: Exercise synchronous and asynchronous processing through a separate worker
+        run: |
+          WORKER_TRANSPORT=uds bash scripts/worker_smoke_test.sh
+          WORKER_TRANSPORT=tcp bash scripts/worker_smoke_test.sh
 
   storage-integration:
     name: LocalFS and MinIO storage integration
@@ -93,11 +119,26 @@ jobs:
       - name: Build runtime image for inspection
         run: docker build --target runtime --tag image-service:security .
 
+      - name: Build worker runtime image for inspection
+        run: docker build --file Dockerfile.worker --target runtime --tag image-service-worker:security .
+
       - name: Scan runtime image for vulnerabilities
         uses: aquasecurity/trivy-action@b6643a29fecd7f34b3597bc6acb0a98b03d33ff8 # v0.33.1
         with:
           scan-type: image
           image-ref: image-service:security
+          version: v0.77.0
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Scan worker image for vulnerabilities
+        uses: aquasecurity/trivy-action@b6643a29fecd7f34b3597bc6acb0a98b03d33ff8 # v0.33.1
+        with:
+          scan-type: image
+          image-ref: image-service-worker:security
           version: v0.77.0
           format: table
           exit-code: '1'
@@ -121,5 +162,24 @@ jobs:
         with:
           name: image-service-runtime-sbom
           path: image-service-runtime.spdx.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Generate worker image SBOM
+        id: generate_worker_sbom
+        if: always()
+        uses: anchore/sbom-action@f8bdd1d8ac5e901a77a92f111440fdb1b593736b # v0.20.6
+        with:
+          image: image-service-worker:security
+          format: spdx-json
+          output-file: image-service-worker-runtime.spdx.json
+          upload-artifact: false
+
+      - name: Upload worker image SBOM
+        if: ${{ always() && steps.generate_worker_sbom.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image-service-worker-runtime-sbom
+          path: image-service-worker-runtime.spdx.json
           if-no-files-found: error
           retention-days: 30
