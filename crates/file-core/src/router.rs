@@ -42,7 +42,7 @@ use axum::{
     routing::get,
 };
 
-/// Builds the complete HTTP router for the image service.
+/// Builds the complete HTTP router for the file infrastructure.
 ///
 /// Routes:
 ///

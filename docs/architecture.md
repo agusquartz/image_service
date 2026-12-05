@@ -54,7 +54,7 @@ image-centered `v0.1.0` production baseline, not a claim about what that release
 contains. The motivation and trade-offs are recorded in
 [ADR 0000](adr/0000-file-infrastructure-architecture.md).
 
-The existing root `image_service` binary delegates startup to the generic
+The existing root `file_infrastructure` binary delegates startup to the generic
 `file-core` crate. The default `images` feature enables the current image routes
 and the `processor-image` crate, preserving service behavior and configuration
 by default. The image processor implements the shared `Processor` contract;
@@ -82,7 +82,7 @@ default (`images`)                 image API plus in-process image processor
 ```
 
 The separate `worker-runtime` package builds `image-worker` and links
-`processor-image`. A worker-only deployment runs `image_service` Core with
+`processor-image`. A worker-only deployment runs `file_infrastructure` Core with
 `--no-default-features --features workers` and the separate `image-worker`
 binary. Core must have `IMAGE_WORKERS_ENABLED=true`; it fails startup otherwise
 because this build has no local processor. A build with `images,workers` may
@@ -411,7 +411,7 @@ Upload Handler
   +----> Bounded RAM buffer, then private staging above configured threshold
   |
   v
-Image Service
+File Infrastructure
   |
   v
 Reduction Layer
@@ -484,7 +484,7 @@ Fetch Handler
   +----> Path validation / ImageKey
   |
   v
-Image Service
+File Infrastructure
   |
   v
 Storage Layer

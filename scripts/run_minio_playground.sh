@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_dir="$(cd -- "$script_dir/.." && pwd)"
-service_image="${PLAYGROUND_IMAGE:-image-service:minio-playground}"
+service_image="${PLAYGROUND_IMAGE:-file-infrastructure:minio-playground}"
 minio_image="${MINIO_IMAGE:-pgsty/minio:latest}"
 playground_port="${PLAYGROUND_PORT:-4173}"
 api_key="${PLAYGROUND_API_KEY:-minio-playground-local-key}"
@@ -21,9 +21,9 @@ rate_write="${IMAGE_RATE_LIMIT_WRITE_REQUESTS:-60}"
 rate_window="${IMAGE_RATE_LIMIT_WINDOW_SECONDS:-60}"
 profiles="${IMAGE_PROCESSING_PROFILES:-{\"playground-avatar\":{\"max_output_bytes\":25600,\"output_width\":128,\"output_height\":128}}}"
 namespace_profiles="${IMAGE_NAMESPACE_PROFILES:-{\"avatars\":\"playground-avatar\"}}"
-network="image-service-playground-net-$$"
-minio_name="image-service-playground-minio-$$"
-service_name="image-service-playground-api-$$"
+network="file-infrastructure-playground-net-$$"
+minio_name="file-infrastructure-playground-minio-$$"
+service_name="file-infrastructure-playground-api-$$"
 server_pid=""
 tmp_dir="$(mktemp -d)"
 
@@ -46,7 +46,7 @@ case "$(uname -m)" in
 esac
 platform="linux/$arch"
 
-echo "Construyendo Image Service para $platform..."
+echo "Construyendo File Infrastructure para $platform..."
 docker buildx build --platform "$platform" --target runtime --tag "$service_image" --load "$repo_dir"
 if ! docker image inspect "$minio_image" >/dev/null 2>&1; then
     echo "Descargando MinIO compatible ($minio_image)..."
@@ -56,7 +56,7 @@ fi
 docker network create "$network" >/dev/null
 minio_access_key="minio-playground-user"
 minio_secret_key="minio-playground-secret-123"
-bucket="image-service-playground"
+bucket="file-infrastructure-playground"
 docker run --detach --rm \
     --name "$minio_name" --network "$network" --network-alias minio \
     --tmpfs /data:rw,nosuid,size=512m,mode=1777 \
@@ -113,7 +113,7 @@ for _ in $(seq 1 100); do
     if curl --fail --silent "$service_url/health" >/dev/null; then healthy=true; break; fi
     sleep 0.2
 done
-[[ "$healthy" == true ]] || { docker logs "$service_name" >&2 || true; fail "Image Service no inició"; }
+[[ "$healthy" == true ]] || { docker logs "$service_name" >&2 || true; fail "File Infrastructure no inició"; }
 
 export PLAYGROUND_PORT="$playground_port"
 export PLAYGROUND_SERVICE_URL="$service_url"

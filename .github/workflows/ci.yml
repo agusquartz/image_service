@@ -42,11 +42,11 @@ jobs:
 
       - name: Check supported feature builds
         run: |
-          cargo check -p image_service --no-default-features --locked
-          cargo check -p image_service --no-default-features --features worker-protocol --locked
-          cargo check -p image_service --no-default-features --features workers --locked
-          cargo check -p image_service --no-default-features --features images --locked
-          cargo check -p image_service --no-default-features --features all --locked
+          cargo check -p file_infrastructure --no-default-features --locked
+          cargo check -p file_infrastructure --no-default-features --features worker-protocol --locked
+          cargo check -p file_infrastructure --no-default-features --features workers --locked
+          cargo check -p file_infrastructure --no-default-features --features images --locked
+          cargo check -p file_infrastructure --no-default-features --features all --locked
           cargo check -p worker-runtime --locked
 
       - name: Run Clippy
@@ -74,7 +74,7 @@ jobs:
 
       - name: Build worker-only Core and worker process
         run: |
-          cargo build --locked --no-default-features --features workers --bin image_service
+          cargo build --locked --no-default-features --features workers --bin file_infrastructure
           cargo build --locked --package worker-runtime --bin image-worker
 
       - name: Exercise synchronous and asynchronous processing through a separate worker
@@ -97,15 +97,15 @@ jobs:
 
       - name: Build runtime container
         id: build_runtime
-        run: docker build --target runtime --tag image-service:ci .
+        run: docker build --target runtime --tag file-infrastructure:ci .
 
       - name: Run LocalFS concurrency and failure smoke tests
-        run: bash scripts/smoke_test.sh image-service:ci
+        run: bash scripts/smoke_test.sh file-infrastructure:ci
 
       - name: Run MinIO concurrency and failure smoke tests
         if: ${{ !cancelled() && steps.build_runtime.outcome == 'success' }}
         env:
-          IMAGE_SERVICE_IMAGE: image-service:ci
+          FILE_INFRASTRUCTURE_IMAGE: file-infrastructure:ci
           MINIO_IMAGE: pgsty/minio@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
         run: |
           docker pull "$MINIO_IMAGE"
@@ -121,16 +121,16 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Build runtime image for inspection
-        run: docker build --target runtime --tag image-service:security .
+        run: docker build --target runtime --tag file-infrastructure:security .
 
       - name: Build worker runtime image for inspection
-        run: docker build --file Dockerfile.worker --target runtime --tag image-service-worker:security .
+        run: docker build --file Dockerfile.worker --target runtime --tag file-infrastructure-image-worker:security .
 
       - name: Scan runtime image for vulnerabilities
         uses: aquasecurity/trivy-action@b6643a29fecd7f34b3597bc6acb0a98b03d33ff8 # v0.33.1
         with:
           scan-type: image
-          image-ref: image-service:security
+          image-ref: file-infrastructure:security
           version: v0.77.0
           format: table
           exit-code: '1'
@@ -142,7 +142,7 @@ jobs:
         uses: aquasecurity/trivy-action@b6643a29fecd7f34b3597bc6acb0a98b03d33ff8 # v0.33.1
         with:
           scan-type: image
-          image-ref: image-service-worker:security
+          image-ref: file-infrastructure-image-worker:security
           version: v0.77.0
           format: table
           exit-code: '1'
@@ -155,17 +155,17 @@ jobs:
         if: always()
         uses: anchore/sbom-action@f8bdd1d8ac5e901a77a92f111440fdb1b593736b # v0.20.6
         with:
-          image: image-service:security
+          image: file-infrastructure:security
           format: spdx-json
-          output-file: image-service-runtime.spdx.json
+          output-file: file-infrastructure-runtime.spdx.json
           upload-artifact: false
 
       - name: Upload runtime image SBOM
         if: ${{ always() && steps.generate_sbom.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: image-service-runtime-sbom
-          path: image-service-runtime.spdx.json
+          name: file-infrastructure-runtime-sbom
+          path: file-infrastructure-runtime.spdx.json
           if-no-files-found: error
           retention-days: 30
 
@@ -174,16 +174,16 @@ jobs:
         if: always()
         uses: anchore/sbom-action@f8bdd1d8ac5e901a77a92f111440fdb1b593736b # v0.20.6
         with:
-          image: image-service-worker:security
+          image: file-infrastructure-image-worker:security
           format: spdx-json
-          output-file: image-service-worker-runtime.spdx.json
+          output-file: file-infrastructure-image-worker-runtime.spdx.json
           upload-artifact: false
 
       - name: Upload worker image SBOM
         if: ${{ always() && steps.generate_worker_sbom.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: image-service-worker-runtime-sbom
-          path: image-service-worker-runtime.spdx.json
+          name: file-infrastructure-image-worker-runtime-sbom
+          path: file-infrastructure-image-worker-runtime.spdx.json
           if-no-files-found: error
           retention-days: 30

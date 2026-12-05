@@ -151,7 +151,7 @@ python3 scripts/bench_capacity.py \
   --rates 10,50,100,250 \
   --ramp-seconds 30 \
   --hold-seconds 60 \
-  --containers image-service-1 \
+  --containers file-infrastructure-1 \
   --listen-ports 3000 \
   --config-label defaults \
   --config-snapshot /path/to/effective-limits.json
@@ -167,7 +167,7 @@ backend if that is the deployment being evaluated.
 python3 scripts/bench_capacity.py \
   --base-urls http://127.0.0.1:3001,http://127.0.0.1:3002,http://127.0.0.1:3003,http://127.0.0.1:3004,http://127.0.0.1:3005 \
   --rates 100,500,1000 \
-  --containers image-service-1,image-service-2,image-service-3,image-service-4,image-service-5
+  --containers file-infrastructure-1,file-infrastructure-2,file-infrastructure-3,file-infrastructure-4,file-infrastructure-5
 ```
 
 To run ordered, concurrent request waves, `--exact-requests-per-method 500`
@@ -193,7 +193,7 @@ python3 scripts/bench_capacity.py \
   --base-urls http://127.0.0.1:3000 \
   --exact-requests-per-method 500 \
   --phase-gap-seconds 30 \
-  --containers image-service-1 \
+  --containers file-infrastructure-1 \
   --listen-ports 3000 \
   --config-label default-limits
 ```
@@ -238,12 +238,12 @@ python3 scripts/bench_capacity.py \
   --base-urls http://127.0.0.1:3000 \
   --async-mode post --rates 5,10,20 --ramp-seconds 10 --hold-seconds 60 \
   --preallocated-vus 32 --max-vus 64 \
-  --containers image-service-1 --listen-ports 3000
+  --containers file-infrastructure-1 --listen-ports 3000
 python3 scripts/bench_capacity.py \
   --base-urls http://127.0.0.1:3000 \
   --async-mode put --rates 5,10,20 --ramp-seconds 10 --hold-seconds 60 \
   --preallocated-vus 32 --max-vus 64 \
-  --containers image-service-1 --listen-ports 3000
+  --containers file-infrastructure-1 --listen-ports 3000
 ```
 
 ```bash
@@ -251,11 +251,11 @@ export IMAGE_API_KEY='your-test-key'
 python3 scripts/bench_capacity.py \
   --base-urls http://127.0.0.1:3000 \
   --async-mode post --exact-async-requests 500 \
-  --containers image-service-1 --listen-ports 3000
+  --containers file-infrastructure-1 --listen-ports 3000
 python3 scripts/bench_capacity.py \
   --base-urls http://127.0.0.1:3000 \
   --async-mode put --exact-async-requests 500 \
-  --containers image-service-1 --listen-ports 3000
+  --containers file-infrastructure-1 --listen-ports 3000
 ```
 
 Async metrics separate submission responses, job-status polls, completion time,
@@ -325,7 +325,7 @@ promise that a million-request target is safe or reachable on a given host.
 ### Exploratory synchronous vs. asynchronous results
 
 These are exploratory measurements from 2026-12-01, not a service capacity
-guarantee. The tests ran with Docker Desktop on ARM64. The Image Service
+guarantee. The tests ran with Docker Desktop on ARM64. The File Infrastructure
 container was limited to 1 CPU and 512 MiB; MinIO ran separately. Rate limits
 were disabled. Each test used target rates of 5, 10, and 20 iterations/s, with a
 60-second hold at each rate. Async tests used at most 64 VUs and waited for
@@ -345,7 +345,7 @@ The comparison is not workload-equivalent: sync used the default mixed ratio
 (10% POST, 10% PUT, 60% full GET, 20% Range GET), while each async run
 submitted only one write method and polled its jobs. The PNG async runs also
 reached the 64-VU generator limit and dropped many scheduled iterations, so
-they did not achieve the offered 5/10/20 requests/s. Image Service CPU was
+they did not achieve the offered 5/10/20 requests/s. File Infrastructure CPU was
 around one full core during those PNG runs, while app memory stayed below 90
 MiB. The results show that async returns an acceptance response before image
 processing finishes; they do not show that async increases the processor's
@@ -373,7 +373,7 @@ On 2026-12-02, three isolated MinIO-backed measurements ran concurrently.
 Each measurement had a separate Docker network and MinIO container, so their
 objects and storage limits were isolated.
 
-The five-instance group used five Image Service containers, each limited to
+The five-instance group used five File Infrastructure containers, each limited to
 0.2 CPU and 100 MiB (500 MiB aggregate), with one MinIO container limited to
 1 GiB and 512 MiB `tmpfs`. The fixture was the 22 KB WebP and the workload was
 the default sync mix, including full GET, Range GET, POST, and PUT:

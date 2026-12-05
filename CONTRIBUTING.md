@@ -1,6 +1,6 @@
-# Contributing to Image Service
+# Contributing to File Infrastructure
 
-Thanks for your interest in contributing to Image Service.
+Thanks for your interest in contributing to File Infrastructure.
 
 ## Development Setup
 

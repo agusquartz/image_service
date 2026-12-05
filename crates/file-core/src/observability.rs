@@ -86,40 +86,40 @@ impl HttpMetrics {
 
     pub fn render_prometheus(&self) -> String {
         let mut output = String::from(
-            "# HELP image_service_http_requests_total HTTP requests by method and status class.\n# TYPE image_service_http_requests_total counter\n",
+            "# HELP file_infrastructure_http_requests_total HTTP requests by method and status class.\n# TYPE file_infrastructure_http_requests_total counter\n",
         );
         for (method_index, method) in METHODS.iter().enumerate() {
             for (class_index, class) in STATUS_CLASSES.iter().enumerate() {
                 let value = self.requests[method_index * STATUS_CLASSES.len() + class_index]
                     .load(Ordering::Relaxed);
                 output.push_str(&format!(
-                    "image_service_http_requests_total{{method=\"{method}\",status_class=\"{class}\"}} {value}\n"
+                    "file_infrastructure_http_requests_total{{method=\"{method}\",status_class=\"{class}\"}} {value}\n"
                 ));
             }
         }
         output.push_str(
-            "# HELP image_service_http_request_duration_seconds HTTP request duration in seconds.\n# TYPE image_service_http_request_duration_seconds histogram\n",
+            "# HELP file_infrastructure_http_request_duration_seconds HTTP request duration in seconds.\n# TYPE file_infrastructure_http_request_duration_seconds histogram\n",
         );
         for (index, bucket) in HISTOGRAM_BUCKETS.iter().enumerate() {
             let value = self.request_duration_buckets[index].load(Ordering::Relaxed);
             output.push_str(&format!(
-                "image_service_http_request_duration_seconds_bucket{{le=\"{bucket}\"}} {value}\n"
+                    "file_infrastructure_http_request_duration_seconds_bucket{{le=\"{bucket}\"}} {value}\n"
             ));
         }
         let duration =
             self.request_duration_nanoseconds.load(Ordering::Relaxed) as f64 / 1_000_000_000.0;
         output.push_str(&format!(
-            "image_service_http_request_duration_seconds_sum {duration:.9}\n"
+            "file_infrastructure_http_request_duration_seconds_sum {duration:.9}\n"
         ));
         output.push_str(&format!(
-            "image_service_http_request_duration_seconds_count {}\n",
+            "file_infrastructure_http_request_duration_seconds_count {}\n",
             self.request_duration_count.load(Ordering::Relaxed)
         ));
         output.push_str(
-            "# HELP image_service_rate_limited_requests_total Requests rejected by rate limits.\n# TYPE image_service_rate_limited_requests_total counter\n",
+            "# HELP file_infrastructure_rate_limited_requests_total Requests rejected by rate limits.\n# TYPE file_infrastructure_rate_limited_requests_total counter\n",
         );
         output.push_str(&format!(
-            "image_service_rate_limited_requests_total {}\n",
+            "file_infrastructure_rate_limited_requests_total {}\n",
             self.rate_limited.load(Ordering::Relaxed)
         ));
         output
@@ -291,20 +291,19 @@ mod tests {
         metrics.record(&Method::POST, StatusCode::TOO_MANY_REQUESTS, 50_000_000);
         let rendered = metrics.render_prometheus();
 
+        assert!(rendered.contains(
+            "file_infrastructure_http_requests_total{method=\"GET\",status_class=\"2xx\"} 1"
+        ));
+        assert!(rendered.contains(
+            "file_infrastructure_http_requests_total{method=\"POST\",status_class=\"4xx\"} 1"
+        ));
+        assert!(rendered.contains("file_infrastructure_rate_limited_requests_total 1"));
         assert!(
-            rendered.contains(
-                "image_service_http_requests_total{method=\"GET\",status_class=\"2xx\"} 1"
-            )
+            rendered.contains("file_infrastructure_http_request_duration_seconds_sum 0.300000000")
         );
         assert!(
-            rendered.contains(
-                "image_service_http_requests_total{method=\"POST\",status_class=\"4xx\"} 1"
-            )
-        );
-        assert!(rendered.contains("image_service_rate_limited_requests_total 1"));
-        assert!(rendered.contains("image_service_http_request_duration_seconds_sum 0.300000000"));
-        assert!(
-            rendered.contains("image_service_http_request_duration_seconds_bucket{le=\"0.5\"} 2")
+            rendered
+                .contains("file_infrastructure_http_request_duration_seconds_bucket{le=\"0.5\"} 2")
         );
     }
 }

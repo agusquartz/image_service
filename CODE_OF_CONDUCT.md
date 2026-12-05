@@ -2,7 +2,7 @@
 
 ## Our Commitment
 
-We want Image Service to be a welcoming, respectful, and productive open-source project.
+We want File Infrastructure to be a welcoming, respectful, and productive open-source project.
 
 Everyone participating in the project is expected to treat other contributors, users, maintainers, and community members with professionalism and respect.
 

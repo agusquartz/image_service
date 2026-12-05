@@ -2,7 +2,7 @@
 
 # HTTP API
 
-This document describes the public HTTP surface of Image Service.
+This document describes the public HTTP surface of File Infrastructure.
 
 ## API Overview
 
@@ -448,7 +448,7 @@ Choose `/api/image-jobs/...` when the surrounding software should accept work
 without holding its own request open for image processing. This fits bulk ERP
 imports, background synchronization, user interfaces that can show a pending
 state, or application servers with short HTTP/proxy timeouts. The upload body
-still has to reach Image Service before it returns `202 Accepted`; image decode,
+still has to reach File Infrastructure before it returns `202 Accepted`; image decode,
 optimization, and publication happen afterward. Async processing therefore
 does not make a slow client upload resumable. Use the optional Tus
 `/api/image-uploads/...` API when the transfer itself must resume after a
@@ -482,16 +482,16 @@ already be fetched.
 
 Async upload works well when the ERP can save a product while its image is
 pending. The following `image_state` values are application-side examples;
-they are not fields returned or managed automatically by Image Service.
+they are not fields returned or managed automatically by File Infrastructure.
 
 1. The user selects an image. The browser displays a local preview immediately
    and sends the product form and file to the ERP backend.
 2. The ERP saves the product. For a new image, it records `image_state=pending`.
    For an edit that already has an image, it keeps the current image URL marked
    ready while recording that a replacement is pending.
-3. The ERP backend sends the file to Image Service using `POST
+3. The ERP backend sends the file to File Infrastructure using `POST
    /api/image-jobs/{namespace}/{resource_id}/{slot}` for a new slot, or `PUT` to
-   that route to create or replace a slot. It keeps the Image Service API key
+   that route to create or replace a slot. It keeps the File Infrastructure API key
    on the backend; do not expose that key in browser code. The ERP stores the
    returned `job_id`, `status_url`, and its stable `Idempotency-Key` alongside
    the pending operation.
