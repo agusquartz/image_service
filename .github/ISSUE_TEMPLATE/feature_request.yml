@@ -1,5 +1,5 @@
 name: Feature request
-description: Suggest an improvement or new capability for Image Service
+description: Suggest an improvement or new capability for File Infrastructure
 title: "[Feature]: "
 body:
   - type: markdown
@@ -32,7 +32,7 @@ body:
     attributes:
       label: Proposed solution
       description: Describe the behavior or API you would like to see.
-      placeholder: Explain what you think Image Service should do.
+      placeholder: Explain what you think File Infrastructure should do.
     validations:
       required: true
 

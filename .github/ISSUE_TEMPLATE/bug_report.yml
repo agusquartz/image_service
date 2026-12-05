@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a reproducible problem with Image Service
+description: Report a reproducible problem with File Infrastructure
 title: "[Bug]: "
 body:
   - type: markdown
@@ -34,7 +34,7 @@ body:
       label: Steps to reproduce
       description: Provide the smallest reproducible sequence you can.
       placeholder: |
-        1. Start Image Service with ...
+        1. Start File Infrastructure with ...
         2. Send ...
         3. Observe ...
     validations:
