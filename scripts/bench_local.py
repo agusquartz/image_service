@@ -29,7 +29,7 @@ RUNTIME_IMAGE = "gcr.io/distroless/cc-debian12:nonroot"
 API_KEY = "local-benchmark-only-key"
 ACCESS_KEY = "bench-minio-user"
 SECRET_KEY = "bench-minio-secret-123"
-BUCKET = "image-service-bench"
+BUCKET = "file-infrastructure-bench"
 ARCHES = ("arm64", "amd64")
 MODES = ("binary", "docker")
 STORAGES = ("localfs", "minio")
@@ -387,16 +387,16 @@ def create_report(db_path: Path, report_path: Path) -> None:
         height = max(80, len(bars) * 28 + 25)
         return f'<svg viewBox="0 0 760 {height}" width="100%" height="{height}">{"".join(bars)}</svg>'
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(f'''<!doctype html><meta charset="utf-8"><title>Image Service local benchmarks</title>
+    report_path.write_text(f'''<!doctype html><meta charset="utf-8"><title>File Infrastructure local benchmarks</title>
 <style>body{{font:14px system-ui;margin:2rem;color:#20242b}}h1,h2{{color:#172b4d}}table{{border-collapse:collapse;width:100%;font-size:12px}}th,td{{border:1px solid #ccd2dc;padding:6px;text-align:right}}th{{background:#eef2f7}}td:nth-child(-n+5){{text-align:left}}.note{{max-width:1000px;background:#fff7d6;padding:12px}}</style>
-<h1>Image Service — benchmarks locales</h1>
+<h1>File Infrastructure — benchmarks locales</h1>
 <p>Resultados consultados directamente desde <code>{html.escape(str(db_path))}</code>.</p>
 <div class="note">AMD64 se ejecuta emulado en un host ARM64. El modo binary ejecuta el artefacto Linux exportado dentro de la imagen Distroless montándolo como archivo; el modo docker usa la imagen runtime del proyecto. LocalFS y MinIO usan almacenamiento efímero. Estas cifras comparan esta máquina/configuración, no equivalen a servidores AMD64 nativos.</div>
 <h2>p95 de latencia por variante y operación</h2>{chart_svg(4, "#4776c5", " ms")}
-<h2>CPU máxima del contenedor de Image Service</h2>{chart_svg(5, "#e08b36", "%")}
-<h2>Uso máximo de memoria del contenedor de Image Service</h2>{chart_svg(6, "#39a987", " MiB", 1024 * 1024)}
-<h2>CPU de Image Service a lo largo de la carga</h2>{timeseries_svg(8, "%")}
-<h2>Memoria de Image Service a lo largo de la carga</h2>{timeseries_svg(9, " MiB", 1024 * 1024)}
+<h2>CPU máxima del contenedor de File Infrastructure</h2>{chart_svg(5, "#e08b36", "%")}
+<h2>Uso máximo de memoria del contenedor de File Infrastructure</h2>{chart_svg(6, "#39a987", " MiB", 1024 * 1024)}
+<h2>CPU de File Infrastructure a lo largo de la carga</h2>{timeseries_svg(8, "%")}
+<h2>Memoria de File Infrastructure a lo largo de la carga</h2>{timeseries_svg(9, " MiB", 1024 * 1024)}
 <h2>CPU de MinIO a lo largo de la carga</h2>{timeseries_svg(8, "%", role="minio")}
 <h2>Memoria de MinIO a lo largo de la carga</h2>{timeseries_svg(9, " MiB", 1024 * 1024, role="minio")}
 <h2>Detalle por ejecución</h2><div style="overflow:auto"><table><thead><tr><th>Arch.</th><th>Ejecución</th><th>Modo</th><th>Storage</th><th>Operación</th><th>Req.</th><th>Errores</th><th>RPS</th><th>p50</th><th>p95</th><th>p99</th><th>CPU avg</th><th>CPU max</th><th>RAM avg</th><th>RAM max</th></tr></thead><tbody>{''.join(table_rows)}</tbody></table></div>
@@ -456,7 +456,7 @@ def main() -> int:
     docker_version = docker("info", "--format", "{{.ServerVersion}} / {{.OperatingSystem}}").stdout.strip()
     db = sqlite3.connect(args.db)
     init_db(db)
-    temp = tempfile.TemporaryDirectory(prefix="image-service-bench-")
+    temp = tempfile.TemporaryDirectory(prefix="file-infrastructure-bench-")
     work = Path(temp.name)
     tag = uuid.uuid4().hex[:8]
     network = f"imgbench-net-{tag}"
@@ -489,9 +489,9 @@ def main() -> int:
                 dest.mkdir()
                 docker("buildx", "build", "--platform", platform_tag, "--target", "binary",
                        "--output", f"type=local,dest={dest}", ".", capture=False, timeout=1800)
-                binary_paths[arch] = dest / "image_service"
+                binary_paths[arch] = dest / "file_infrastructure"
             if "docker" in modes:
-                image_tag = f"image-service:bench-{arch}-{tag}"
+                image_tag = f"file-infrastructure:bench-{arch}-{tag}"
                 docker("buildx", "build", "--platform", platform_tag, "--target", "runtime",
                        "--tag", image_tag, "--load", ".", capture=False, timeout=1800)
                 image_tags[arch] = image_tag
@@ -516,11 +516,11 @@ def main() -> int:
                               "--env", "IMAGE_RATE_LIMIT_READ_REQUESTS=0",
                               "--env", "IMAGE_RATE_LIMIT_WRITE_REQUESTS=0"]
                     if args.profile_processing:
-                        common.extend(["--env", "RUST_LOG=image_service=info,image_processing_profile=debug"])
+                        common.extend(["--env", "RUST_LOG=file_core=info,image_processing_profile=debug"])
                     if mode == "binary":
                         binary = binary_paths[arch]
-                        common.extend(["--mount", f"type=bind,source={binary},target=/image_service,readonly",
-                                       "--entrypoint", "/image_service"])
+                        common.extend(["--mount", f"type=bind,source={binary},target=/file_infrastructure,readonly",
+                                       "--entrypoint", "/file_infrastructure"])
                     if storage == "localfs":
                         common.extend(["--env", "IMAGE_STORAGE_SCHEME=fs",
                                        "--env", "IMAGE_STORAGE_ROOT=/data",

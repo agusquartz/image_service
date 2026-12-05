@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-core_bin="$repo_root/target/debug/image_service"
+core_bin="$repo_root/target/debug/file_infrastructure"
 worker_bin="$repo_root/target/debug/image-worker"
 if [[ ! -x "$core_bin" || ! -x "$worker_bin" ]]; then
   echo "Build the worker-only Core and image-worker first (see docs/deployment.md)." >&2
