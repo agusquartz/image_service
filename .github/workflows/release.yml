@@ -82,8 +82,8 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          asset="image_service-v$RELEASE_VERSION-linux-amd64"
-          install -D target/release/image_service "dist/$asset"
+          asset="file_infrastructure-v$RELEASE_VERSION-linux-amd64"
+          install -D target/release/file_infrastructure "dist/$asset"
           cd dist
           sha256sum "$asset" > "$asset.sha256"
 
@@ -97,8 +97,8 @@ jobs:
           target_commitish: ${{ github.sha }}
           generate_release_notes: true
           files: |
-            dist/image_service-v${{ steps.version.outputs.version }}-linux-amd64
-            dist/image_service-v${{ steps.version.outputs.version }}-linux-amd64.sha256
+            dist/file_infrastructure-v${{ steps.version.outputs.version }}-linux-amd64
+            dist/file_infrastructure-v${{ steps.version.outputs.version }}-linux-amd64.sha256
 
       - name: Trigger multi-architecture Docker publication
         if: github.event_name == 'push' && steps.version.outputs.publish == 'true'

@@ -471,7 +471,7 @@ handler allows five attempts. Exhausted or non-retryable failures become
 terminal `failed` jobs. A dependent job is not claimable until all parents
 succeed; it becomes cancelled if a dependency fails or is cancelled.
 
-The scheduler API supports cancellation internally, but Image Service does
+The scheduler API supports cancellation internally, but File Infrastructure does
 not expose a public cancellation route. Synchronous image mutations may cancel
 targeted image jobs as described above. Other pending/retrying work can be
 cancelled by an internal caller. For running work, cancellation is signalled

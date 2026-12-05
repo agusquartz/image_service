@@ -2,8 +2,9 @@
 
 ## Supported Versions
 
-Image Service has a published production-baseline release. Security fixes are
-provided for the latest stable release line and the current `main` branch.
+The project has a published production-baseline release, `v0.1.0`, under its
+earlier Image Service name. Security fixes are provided for the latest stable
+release line and the current `main` branch.
 
 | Version | Supported |
 | --- | --- |
@@ -62,7 +63,7 @@ Examples of issues that should be reported privately include:
 - Exposure of API keys, credentials, or sensitive configuration.
 - Request-size or decoder-limit bypasses.
 - Unsafe behavior involving storage backends.
-- Vulnerabilities in dependencies that are exploitable through Image Service.
+- Vulnerabilities in dependencies that are exploitable through File Infrastructure.
 
 Normal bugs that do not have a security impact can be reported using the public bug-report template.
 
@@ -76,9 +77,9 @@ appropriate.
 
 ## Third-Party Dependencies
 
-Image Service depends on third-party Rust crates and native image-processing components.
+File Infrastructure depends on third-party Rust crates and native image-processing components.
 
-If a vulnerability originates entirely in an upstream dependency, reports are still useful when the issue is exploitable through Image Service. The project may coordinate remediation through a dependency update or upstream fix.
+If a vulnerability originates entirely in an upstream dependency, reports are still useful when the issue is exploitable through File Infrastructure. The project may coordinate remediation through a dependency update or upstream fix.
 
 ## Automated Supply-Chain Checks
 

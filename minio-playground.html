@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Image Service · MinIO Playground</title>
+  <title>File Infrastructure · MinIO Playground</title>
   <link rel="icon" href="data:,">
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
@@ -18,7 +18,7 @@
   <header class="border-b border-stone-200 bg-white">
     <div class="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-5 py-4">
       <div>
-        <p class="text-xs font-semibold uppercase tracking-[0.14em] text-stone-500">Image Service / pruebas locales</p>
+        <p class="text-xs font-semibold uppercase tracking-[0.14em] text-stone-500">File Infrastructure / pruebas locales</p>
         <h1 class="mt-1 text-xl font-semibold tracking-tight">MinIO Playground</h1>
       </div>
       <div class="flex flex-wrap items-center gap-3 text-sm">
@@ -180,7 +180,7 @@
   <script>
     const $ = (id) => document.getElementById(id);
     const state = { original: null, originalUrl: null, resultUrl: null, outputBlob: null, etag: null, lastResponse: "{}", config: null };
-    const ORIGINAL_DB = "image-service-minio-playground";
+    const ORIGINAL_DB = "file-infrastructure-minio-playground";
     document.querySelectorAll(".action-button").forEach((button) => button.classList.add("rounded", "border", "border-stone-300", "px-3", "py-2", "text-sm", "font-medium", "hover:bg-stone-50"));
 
     function bytes(value) {
@@ -427,7 +427,7 @@
       if (result.response.ok) await listResource();
     }
     async function showLogs() {
-      await request("GET", "/__logs", { auth: false, note: "Logs JSON del contenedor de Image Service." });
+      await request("GET", "/__logs", { auth: false, note: "Logs JSON del contenedor de File Infrastructure." });
     }
     async function init() {
       try {
@@ -436,9 +436,9 @@
         state.config = await response.json();
         $("api-key").value = state.config.api_key || "";
         $("runtime-info").textContent = `${state.config.platform} · ${state.config.storage}`;
-        setStatus("Image Service y MinIO activos", true);
+        setStatus("File Infrastructure y MinIO activos", true);
         const settings = [
-          `Image Service: ${state.config.image}`, `MinIO: ${state.config.minio}`,
+          `File Infrastructure: ${state.config.image}`, `MinIO: ${state.config.minio}`,
           `API auth: read=${state.config.read_auth}, write=${state.config.write_auth}`,
           `Metrics: ${state.config.metrics_enabled ? "enabled" : "disabled"} (auth=${state.config.metrics_auth})`,
           `Límites: input ${bytes(state.config.max_input_bytes)}, output ${bytes(state.config.max_output_bytes)}, dimensiones ${state.config.width}×${state.config.height}, slots ${state.config.max_slots}`,

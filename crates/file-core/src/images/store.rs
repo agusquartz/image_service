@@ -1606,7 +1606,7 @@ mod tests {
     async fn creates_presigned_read_request_for_s3_without_network_access() {
         let operator = Operator::new(
             opendal::services::S3::default()
-                .bucket("image-service-test")
+                .bucket("file-infrastructure-test")
                 .region("us-east-1")
                 .endpoint("http://127.0.0.1:9000")
                 .access_key_id("test-access-key")

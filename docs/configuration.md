@@ -2,7 +2,7 @@
 
 # Configuration
 
-Image Service combines runtime environment configuration with safety limits that have configurable defaults. Upload byte limits, output dimensions, decoder dimensions, decoder allocation, and processing-memory admission can be configured through environment variables. These settings have a direct hardware cost: the compressed file size does not predict the decoded pixel buffer or temporary resize/encode buffers, and concurrent processing multiplies that working memory. The service does not detect available host RAM and choose values automatically; the operator should size these settings for the machine and container limits.
+File Infrastructure combines runtime environment configuration with safety limits that have configurable defaults. Upload byte limits, output dimensions, decoder dimensions, decoder allocation, and processing-memory admission can be configured through environment variables. These settings have a direct hardware cost: the compressed file size does not predict the decoded pixel buffer or temporary resize/encode buffers, and concurrent processing multiplies that working memory. The service does not detect available host RAM and choose values automatically; the operator should size these settings for the machine and container limits.
 
 Storage is provided through OpenDAL. The currently compiled storage backends are:
 
@@ -241,7 +241,7 @@ Read and write requests use independent fixed-window limits per socket peer IP. 
 
 This is a source-network limit, not a per-person or per-ERP-user quota. Users behind carrier-grade NAT (CGNAT), an office gateway, a reverse proxy, or a CDN can appear as one IP and collectively consume the same budget. This can cause legitimate clients to receive `429` during traffic peaks. When deploying behind an intermediary, the service still sees the intermediary's socket IP; it does not trust `X-Forwarded-For` or `Forwarded`. Do not set a low per-IP limit for shared public traffic without accounting for that aggregation. Raise the applicable limit for the expected aggregate traffic, or enforce fairness at a trusted edge. Setting a limit to `0` removes that application-level protection for that request class.
 
-Every response includes a server-generated `X-Request-ID`. Structured JSON logs use `tracing`; set `RUST_LOG` to adjust the filter (for example, `RUST_LOG=image_service=debug`). Set `IMAGE_METRICS_ENABLED=true` to expose Prometheus metrics at `/metrics`. Authentication is independently controlled by `IMAGE_METRICS_AUTH`, which defaults to `true`.
+Every response includes a server-generated `X-Request-ID`. Structured JSON logs use `tracing`; set `RUST_LOG` to adjust the filter (for example, `RUST_LOG=file_core=debug`). Set `IMAGE_METRICS_ENABLED=true` to expose Prometheus metrics at `/metrics`. Authentication is independently controlled by `IMAGE_METRICS_AUTH`, which defaults to `true`.
 
 The current endpoint exports HTTP request totals by method/status class, an HTTP request-duration histogram, and a counter for rate-limited (`429`) requests. It does not currently report image-processing duration, compression ratio, input/output bytes, storage latency/failures, or OpenTelemetry traces/metrics. Those are future observability features, not part of the current endpoint.
 
@@ -379,7 +379,7 @@ Basic configuration:
 IMAGE_STORAGE_SCHEME=fs
 ```
 
-If no root is explicitly configured, Image Service uses the operating system's local application-data directory.
+If no root is explicitly configured, File Infrastructure uses the operating system's local application-data directory.
 
 Typical defaults are:
 
@@ -400,6 +400,25 @@ macOS:
 ```text
 ~/Library/Application Support/image-service/images
 ```
+
+The `image-service` directory name is retained for existing installations so
+upgrading the executable does not silently move or abandon stored files and
+SQLite state. It is a data-directory compatibility default, not the name of
+the application package or executable.
+
+Each data location can be set explicitly. To keep an existing installation's
+layout during an upgrade, point these settings at its current paths:
+
+```dotenv
+IMAGE_STORAGE_ROOT=/var/lib/image-service/images
+IMAGE_STORAGE_ATOMIC_WRITE_DIR=/var/lib/image-service/images/.tmp
+IMAGE_JOB_DB_PATH=/var/lib/image-service/jobs.sqlite3
+IMAGE_STORAGE_CATALOG_DB_PATH=/var/lib/image-service/storage-catalog.sqlite3
+```
+
+`IMAGE_STORAGE_ROOT` is also used by the separate `image-worker`; configure the
+same value for Core and worker when they share LocalFS staging. SQLite path
+variables are used by Core.
 
 ### `IMAGE_STORAGE_ROOT`
 
@@ -435,7 +454,7 @@ is physically stored as:
 
 Optional temporary directory used by OpenDAL for atomic filesystem writes.
 
-When filesystem storage is selected and this option is omitted, Image Service automatically uses:
+When filesystem storage is selected and this option is omitted, File Infrastructure automatically uses:
 
 ```text
 <IMAGE_STORAGE_ROOT>/.tmp
@@ -797,7 +816,7 @@ Controls whether `GET /metrics` requires `Authorization: Bearer <IMAGE_API_KEY>`
 
 ### `RUST_LOG`
 
-Controls the `tracing` log filter. Logs are structured JSON written to stdout. Each event has fields such as a timestamp, a `level`, and a `message`; request completion events also include the request ID, method, route label, status, and duration. There are no bracketed prefixes like `[WARNING]` or `[DEBUG]`: severity is represented in the JSON `level` field. Rust tracing levels are `ERROR`, `WARN`, `INFO`, `DEBUG`, and `TRACE` (`WARN` is used instead of `WARNING`). The default filter is `info`; for example, `RUST_LOG=image_service=debug` enables debug events from this service.
+Controls the `tracing` log filter. Logs are structured JSON written to stdout. Each event has fields such as a timestamp, a `level`, and a `message`; request completion events also include the request ID, method, route label, status, and duration. There are no bracketed prefixes like `[WARNING]` or `[DEBUG]`: severity is represented in the JSON `level` field. Rust tracing levels are `ERROR`, `WARN`, `INFO`, `DEBUG`, and `TRACE` (`WARN` is used instead of `WARNING`). The default filter is `info`; for example, `RUST_LOG=file_core=debug` enables debug events from the Core crate.
 
 The service does not write log files or impose a file-size limit. Configure retention and rotation in the runtime or platform that collects stdout. Docker logging drivers, systemd/journald, and hosted log platforms each manage this according to their deployment. This keeps file permissions, disk quotas, and rotation policy outside the application.
 

@@ -2,7 +2,7 @@
 
 # Deployment
 
-This document covers the current source-based deployment model and the runtime environment expected by Image Service.
+This document covers the current source-based deployment model and the runtime environment expected by File Infrastructure.
 
 Storage is provided through OpenDAL. The currently compiled storage backends are:
 
@@ -34,7 +34,7 @@ The service is a self-hosted server application and is not intended to be publis
 
 ## Customer Deployment Isolation
 
-Deploy one Image Service instance for each customer or operating organization. Give each instance its own API key, configuration, and storage credentials; use a separate filesystem location or bucket/prefix as appropriate. This separates customer data and helps keep application failures, configuration changes, and maintenance within that deployment. An ERP can serve multiple ERP tenants through its dedicated instance by assigning one or more stable namespaces to each tenant, for example separate namespaces for products and user profiles. Namespaces are only logical partitions: Image Service does not authorize by namespace, and the instance API key covers all namespaces. The ERP must authenticate users and derive the selected namespace in its backend. See [Tenant Partitioning](tenant-partitioning.md) for examples and security limits. If deployments share a host, cluster, network, or storage system, those remain shared failure and security dependencies.
+Deploy one File Infrastructure instance for each customer or operating organization. Give each instance its own API key, configuration, and storage credentials; use a separate filesystem location or bucket/prefix as appropriate. This separates customer data and helps keep application failures, configuration changes, and maintenance within that deployment. An ERP can serve multiple ERP tenants through its dedicated instance by assigning one or more stable namespaces to each tenant, for example separate namespaces for products and user profiles. Namespaces are only logical partitions: File Infrastructure does not authorize by namespace, and the instance API key covers all namespaces. The ERP must authenticate users and derive the selected namespace in its backend. See [Tenant Partitioning](tenant-partitioning.md) for examples and security limits. If deployments share a host, cluster, network, or storage system, those remain shared failure and security dependencies.
 
 The version currently on `main` is used in production by two companies running an ERP developed by the project maintainer. As of November 2026, no production errors or operational problems have been reported for that version.
 
@@ -70,7 +70,7 @@ For a release build:
 cargo build --release
 ```
 
-This builds the compatible image service using the default `images` feature.
+This builds the compatible file infrastructure using the default `images` feature.
 Feature variants are:
 
 ```bash
@@ -94,17 +94,17 @@ processing can use the worker. Synchronous handlers wait for a worker result
 before responding; the image-job API returns `202 Accepted` and completes via
 the durable scheduler.
 
-The Dockerfile explicitly builds package `image_service`. Its default is
-`IMAGE_SERVICE_FEATURES=images`; use `--build-arg IMAGE_SERVICE_FEATURES=workers`
+The Dockerfile explicitly builds package `file_infrastructure`. Its default is
+`FILE_INFRASTRUCTURE_FEATURES=images`; use `--build-arg FILE_INFRASTRUCTURE_FEATURES=workers`
 for a worker-only Core with no in-process image processor, or `all` to include
 both dispatch and local fallback. `worker-protocol` alone only builds the DTOs.
 `Dockerfile.worker` builds the separate image-worker container:
 
 ```bash
-docker build --tag image-service:local .
-docker build --build-arg IMAGE_SERVICE_FEATURES=all --tag image-service:all .
-docker build --build-arg IMAGE_SERVICE_FEATURES=workers --tag image-service:core-workers .
-docker build --file Dockerfile.worker --tag image-service-worker:local .
+docker build --tag file-infrastructure:local .
+docker build --build-arg FILE_INFRASTRUCTURE_FEATURES=all --tag file-infrastructure:all .
+docker build --build-arg FILE_INFRASTRUCTURE_FEATURES=workers --tag file-infrastructure:core-workers .
+docker build --file Dockerfile.worker --tag file-infrastructure-image-worker:local .
 ```
 
 Set `IMAGE_WORKERS_ENABLED=true` and the same `IMAGE_WORKER_AUTH_TOKEN` on Core
@@ -259,6 +259,11 @@ dependencies stay out of the deployable image:
    Distroless runtime image. It runs as the non-root Distroless user and does
    not include a shell, package manager, Rust toolchain, or source tree.
 
+The Core and worker use Distroless `base-nossl`: both use Rustls for TLS and do
+not need OpenSSL at runtime. The builder copies the required `libgcc_s` runtime
+library into the image explicitly. This keeps unrelated OpenSSL packages out
+of the runtime image and reduces its scanned package set.
+
 Docker only includes the final target's filesystem layers in the resulting
 image. BuildKit may retain builder layers in its local cache, but those cached
 layers are not shipped to a registry with the runtime image. This reduces the
@@ -269,7 +274,7 @@ containers and settings; it is not what makes the image multi-stage or small.
 Build the default runtime target:
 
 ```bash
-docker build -t image-service:local .
+docker build -t file-infrastructure:local .
 ```
 
 To export just the platform-specific executable instead of building a runtime
@@ -282,7 +287,7 @@ docker buildx build --platform linux/arm64 --target binary \
   --output type=local,dest=./dist/arm64 .
 ```
 
-The exported file is named `image_service`. Building for `linux/arm64` on an
+The exported Core executable is named `file_infrastructure`. Building for `linux/arm64` on an
 Apple Silicon Mac targets the same Linux ARM64 platform used by Ampere and
 cloud ARM instances; Docker Desktop supplies the Linux VM. Building for
 `linux/amd64` on Apple Silicon may use emulation and is generally slower than
@@ -299,7 +304,7 @@ docker run --rm --read-only \
   --env IMAGE_STORAGE_SCHEME=fs \
   --env IMAGE_STORAGE_ROOT=/tmp/image-storage \
   --env IMAGE_STORAGE_ATOMIC_WRITE_DIR=/tmp/image-storage/.tmp \
-  image-service:local
+  file-infrastructure:local
 ```
 
 The image storage in this example is temporary, but the named volume preserves
@@ -324,8 +329,8 @@ Apple Silicon is a macOS host, while these images are Linux containers; Docker D
 Build either platform locally with Buildx:
 
 ```bash
-docker buildx build --platform linux/amd64 --target runtime --tag image-service:local-amd64 --load .
-docker buildx build --platform linux/arm64 --target runtime --tag image-service:local-arm64 --load .
+docker buildx build --platform linux/amd64 --target runtime --tag file-infrastructure:local-amd64 --load .
+docker buildx build --platform linux/arm64 --target runtime --tag file-infrastructure:local-arm64 --load .
 ```
 
 The initial `v0.1.0` baseline contains only a standalone Linux `amd64` binary and checksum; it predates Docker image distribution. For subsequent releases, updating `Cargo.toml` on `main` triggers the Release workflow when the version differs from the previous commit. After creating the GitHub release and its `amd64` assets, that workflow explicitly dispatches the Docker workflow. The Docker workflow builds Linux `amd64` and `arm64` binaries and images, adds the `arm64` release assets, and publishes architecture-specific and multi-architecture GHCR tags. This explicit dispatch is needed because tags created by workflows using `GITHUB_TOKEN` do not trigger ordinary tag-push workflows. Manual version-tag pushes also run the Docker publication workflow directly.
@@ -346,21 +351,21 @@ After the first image is published, set the GHCR package visibility to **Public*
 The filesystem endpoint smoke test exercises the private/private default, public-read/private-write, private-read/public-write, explicitly unprotected policies, and explicitly public metrics; missing-key and removed-setting startup failures; rate-limit `429`/`Retry-After`; request IDs; authenticated-by-default Prometheus metrics; POST create-only behavior; PUT replacement; GET, HEAD, info, listing, slot/resource DELETE; processing profiles; invalid configuration; concurrent upload/delete races; client cancellation; and graceful shutdown during an active upload. It needs Docker, `curl`, and Python 3:
 
 ```bash
-docker build -t image-service:local .
-bash scripts/smoke_test.sh image-service:local
+docker build -t file-infrastructure:local .
+bash scripts/smoke_test.sh file-infrastructure:local
 ```
 
 When the default local fixture `TEST_IMAGE_ORIGINAL.png` is absent, the script generates a deterministic PNG in its temporary directory and removes it on exit. It also generates a larger temporary PNG for rate-limited race, cancellation, and graceful-shutdown checks, so those tests do not depend on the size of the selected image. This keeps private/local test images out of Git while allowing clean checkouts and CI to run the same checks. Pass another local PNG/JPEG path as the script's second argument when you want to test a specific image.
 
 ### MinIO S3-compatible smoke test
 
-The MinIO test starts a MinIO-compatible server and Image Service on a private Docker network. Both use ephemeral containers and a `tmpfs` object directory; the script removes the containers and network on exit. It checks create-only and replace uploads, concurrent external S3 writes against GET snapshots (body and ETag must identify the same version), stale conditional validators, S3 GET/HEAD, metadata-bearing listings including a legacy slot above the configured limit, a namespace-specific processing profile, direct download through a presigned URL, slot deletion, recursive resource-level deletion, upload/delete races, and client cancellation. It pauses MinIO to simulate an unavailable S3 dependency: liveness must remain healthy, readiness must return `503 Service Unavailable`, and storage reads must recover after MinIO resumes. It also restarts Image Service while MinIO remains available and confirms completed async job records and image objects remain accessible. The resource deletion test verifies idempotence and confirms that objects under a similarly named resource are preserved.
+The MinIO test starts a MinIO-compatible server and File Infrastructure on a private Docker network. Both use ephemeral containers and a `tmpfs` object directory; the script removes the containers and network on exit. It checks create-only and replace uploads, concurrent external S3 writes against GET snapshots (body and ETag must identify the same version), stale conditional validators, S3 GET/HEAD, metadata-bearing listings including a legacy slot above the configured limit, a namespace-specific processing profile, direct download through a presigned URL, slot deletion, recursive resource-level deletion, upload/delete races, and client cancellation. It pauses MinIO to simulate an unavailable S3 dependency: liveness must remain healthy, readiness must return `503 Service Unavailable`, and storage reads must recover after MinIO resumes. It also restarts File Infrastructure while MinIO remains available and confirms completed async job records and image objects remain accessible. The resource deletion test verifies idempotence and confirms that objects under a similarly named resource are preserved.
 
 ```bash
 bash scripts/verify_phase1_phase2.sh ./TEST_IMAGE_ORIGINAL.png
 ```
 
-The combined script builds the Distroless service image, runs the filesystem smoke test, pulls the MinIO-compatible test image if needed, and runs the S3-compatible smoke test. Both test backends use volatile storage and clean up their containers. Set `MINIO_IMAGE` to use a different MinIO-compatible image and `IMAGE_SERVICE_IMAGE` to choose the service image tag. The individual scripts can also be run separately. GitHub Actions runs both scripts on pushes and pull requests targeting `main` or `develop`; the MinIO test still runs if the LocalFS test fails, provided the runtime image built successfully. CI uses generated fixtures and does not require the local `TEST_IMAGE_ORIGINAL.png`.
+The combined script builds the Distroless service image, runs the filesystem smoke test, pulls the MinIO-compatible test image if needed, and runs the S3-compatible smoke test. Both test backends use volatile storage and clean up their containers. Set `MINIO_IMAGE` to use a different MinIO-compatible image and `FILE_INFRASTRUCTURE_IMAGE` to choose the service image tag. The individual scripts can also be run separately. GitHub Actions runs both scripts on pushes and pull requests targeting `main` or `develop`; the MinIO test still runs if the LocalFS test fails, provided the runtime image built successfully. CI uses generated fixtures and does not require the local `TEST_IMAGE_ORIGINAL.png`.
 
 Both smoke scripts also send invalid bytes to an occupied POST slot to verify the early `409 Conflict` (resource already exists) preflight, issue slot/resource DELETE while a rate-limited upload is still in progress, and cancel a separate upload. They verify that stale uploads return `409 Conflict` and cannot recreate deleted content, and that a cancelled upload leaves no stored object.
 
@@ -374,7 +379,7 @@ synchronous processing. The MinIO variant repeats the TLS worker flow with
 Core and worker sharing an ephemeral S3-compatible bucket:
 
 ```bash
-cargo build --locked --no-default-features --features workers --bin image_service
+cargo build --locked --no-default-features --features workers --bin file_infrastructure
 cargo build --locked --package worker-runtime --bin image-worker
 WORKER_TRANSPORT=uds bash scripts/worker_smoke_test.sh
 WORKER_TRANSPORT=tcp bash scripts/worker_smoke_test.sh
@@ -404,7 +409,7 @@ The standalone executable is a Linux `amd64` GNU/Linux build and requires a comp
 
 ## Storage
 
-Image Service uses OpenDAL to provide backend-independent image storage.
+File Infrastructure uses OpenDAL to provide backend-independent image storage.
 
 The backend is selected at runtime using:
 
@@ -438,7 +443,7 @@ Filesystem storage is the default backend:
 IMAGE_STORAGE_SCHEME=fs
 ```
 
-If no storage root is configured, Image Service uses the operating system's local application-data directory.
+If no storage root is configured, File Infrastructure uses the operating system's local application-data directory.
 
 Typical locations are:
 
@@ -594,9 +599,9 @@ A reverse proxy can provide:
 
 The application-level body and decoder limits should remain enabled even when equivalent proxy limits exist.
 
-For filesystem deployments, the reverse proxy does not need direct access to stored images because retrieval continues through Image Service.
+For filesystem deployments, the reverse proxy does not need direct access to stored images because retrieval continues through File Infrastructure.
 
-For S3 deployments, the current API also retrieves stored images through Image Service. Direct object-store delivery or presigned URLs are future possibilities rather than current behavior.
+For S3 deployments, the current API also retrieves stored images through File Infrastructure. Direct object-store delivery or presigned URLs are future possibilities rather than current behavior.
 
 ---
 
@@ -630,7 +635,7 @@ The container runtime's stop grace period must allow both the HTTP drain and the
 
 ```yaml
 services:
-  image-service:
+  file-infrastructure:
     stop_grace_period: 60s
 ```
 
@@ -663,7 +668,7 @@ Consider:
 - Provider-specific durability settings.
 - Storage quotas and billing alerts.
 
-Image Service itself does not currently manage backup policies.
+File Infrastructure itself does not currently manage backup policies.
 
 ---
 

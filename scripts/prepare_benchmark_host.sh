@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Prepare a native Linux/amd64 host for the local Image Service benchmark.
+# Prepare a native Linux/amd64 host for the local File Infrastructure benchmark.
 # Results stay under bench/results, which is ignored by Git.
 
 repo_url="${REPO_URL:-https://github.com/agusquartz/image_service.git}"
 branch="${BRANCH:-develop}"
-work_dir="${WORK_DIR:-${HOME}/image_service-benchmark}"
+work_dir="${WORK_DIR:-${HOME}/file-infrastructure-benchmark}"
 fixture_path="${FIXTURE_PATH:-}"
-builder_name="${BUILDER_NAME:-image-service-benchmark}"
+builder_name="${BUILDER_NAME:-file-infrastructure-benchmark}"
 
 die() {
     printf 'ERROR: %s\n' "$*" >&2
@@ -80,7 +80,7 @@ docker pull --platform linux/amd64 pgsty/minio:latest
 
 printf 'Warming the release build and BuildKit dependency cache...\n'
 docker buildx build --platform linux/amd64 --target runtime \
-    --tag image-service:bench-prefetch-amd64 --load "$work_dir"
+    --tag file-infrastructure:bench-prefetch-amd64 --load "$work_dir"
 
 printf '\nPrepared checkout: %s\n' "$work_dir"
 printf 'Branch: %s\n' "$(git -C "$work_dir" branch --show-current)"

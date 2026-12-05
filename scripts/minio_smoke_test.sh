@@ -2,17 +2,17 @@
 set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-image_name="${IMAGE_SERVICE_IMAGE:-image-service:local}"
+image_name="${FILE_INFRASTRUCTURE_IMAGE:-file-infrastructure:local}"
 minio_image="${MINIO_IMAGE:-pgsty/minio:latest}"
 image_file="${1:-$repo_dir/TEST_IMAGE_ORIGINAL.png}"
 suffix="$$"
-network="image-service-minio-test-$suffix"
-minio_name="image-service-minio-$suffix"
-service_name="image-service-s3-$suffix"
+network="file-infrastructure-minio-test-$suffix"
+minio_name="file-infrastructure-minio-$suffix"
+service_name="file-infrastructure-s3-$suffix"
 writer_pid=""
 access_key="minio-test-user"
 secret_key="minio-test-password-123"
-bucket="image-service-smoke"
+bucket="file-infrastructure-smoke"
 tmp_dir="$(mktemp -d)"
 
 fail() {
@@ -150,8 +150,8 @@ for _ in $(seq 1 100); do
     fi
     sleep 0.2
 done
-curl --fail --silent "$service_url/health" >/dev/null || fail "Image Service did not become healthy"
-curl --fail --silent "$service_url/health/live" >/dev/null || fail "Image Service liveness probe failed"
+curl --fail --silent "$service_url/health" >/dev/null || fail "File Infrastructure did not become healthy"
+curl --fail --silent "$service_url/health/live" >/dev/null || fail "File Infrastructure liveness probe failed"
 curl --fail --silent "$service_url/health/ready" >/dev/null || fail "MinIO storage readiness probe failed"
 
 image_route="$service_url/api/images/minio-smoke/1/1"
@@ -443,9 +443,9 @@ echo "PASS: MinIO durable async image POST/PUT, status, conflicts, and idempoten
 # Restart only the service while retaining its anonymous job database volume
 # and MinIO objects. Completed job records and published image bytes must both
 # remain available after startup recovery.
-docker restart --time 35 "$service_name" >/dev/null || fail "Image Service did not restart cleanly against MinIO"
+docker restart --time 35 "$service_name" >/dev/null || fail "File Infrastructure did not restart cleanly against MinIO"
 service_port="$(docker port "$service_name" 3000/tcp | awk -F: 'NR == 1 {print $NF}')"
-[[ -n "$service_port" ]] || fail "could not determine the Image Service port after restart"
+[[ -n "$service_port" ]] || fail "could not determine the File Infrastructure port after restart"
 service_url="http://127.0.0.1:$service_port"
 image_route="$service_url/api/images/minio-smoke/1/1"
 service_ready=false
@@ -458,7 +458,7 @@ for _ in $(seq 1 100); do
     fi
     sleep 0.2
 done
-[[ "$service_ready" == true ]] || fail "Image Service did not become ready after restart (HTTP $status)"
+[[ "$service_ready" == true ]] || fail "File Infrastructure did not become ready after restart (HTTP $status)"
 for job_id in "$async_job_id" "$async_put_job_id"; do
     status="$(curl --silent --show-error --output "$tmp_dir/restarted-job.json" --write-out '%{http_code}' \
         -H 'Authorization: Bearer storage-usage-smoke-key' "$service_url/api/image-jobs/$job_id")"
@@ -474,8 +474,8 @@ status="$(curl --silent --show-error --output "$tmp_dir/restarted-image.webp" --
     -H 'Authorization: Bearer storage-usage-smoke-key' \
     "$service_url/api/images/minio-smoke/async-resource/1")"
 [[ "$status" == 200 && -s "$tmp_dir/restarted-image.webp" ]] \
-    || fail "MinIO image result was unavailable after Image Service restart (HTTP $status)"
-echo "PASS: completed async jobs and MinIO objects survive Image Service restart"
+    || fail "MinIO image result was unavailable after File Infrastructure restart (HTTP $status)"
+echo "PASS: completed async jobs and MinIO objects survive File Infrastructure restart"
 
 # Seed a legacy slot above the configured creation ceiling directly in S3.
 curl --fail --silent --show-error \

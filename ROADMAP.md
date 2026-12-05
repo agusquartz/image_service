@@ -3,7 +3,7 @@
 [← Back to README](README.md)
 
 The repository is building self-hosted file infrastructure as a service, with
-image processing as its first capability. The default `image_service` build
+image processing as its first capability. The default `file_infrastructure` build
 runs `file-core`, invokes `processor-image` in-process, and stores results
 through OpenDAL. Feature-selected builds can omit the in-process processor and
 use the separate `image-worker` executable instead:
@@ -108,7 +108,7 @@ The configured OpenDAL operator determines where those bytes are physically stor
 Conceptually:
 
 ```text
-Image Service
+File Infrastructure
      |
      v
  ImageStore
@@ -460,9 +460,9 @@ Reducing the configured limit does not hide or delete existing higher-numbered s
 
 The current optional `/metrics` endpoint (`IMAGE_METRICS_ENABLED=true`) exports three bounded-cardinality Prometheus metric families:
 
-- `image_service_http_requests_total`, a counter labeled by HTTP method and status class (not route, namespace, or resource).
-- `image_service_http_request_duration_seconds`, an HTTP request-duration histogram with sum and count.
-- `image_service_rate_limited_requests_total`, a counter of requests rejected with `429`.
+- `file_infrastructure_http_requests_total`, a counter labeled by HTTP method and status class (not route, namespace, or resource).
+- `file_infrastructure_http_request_duration_seconds`, an HTTP request-duration histogram with sum and count.
+- `file_infrastructure_rate_limited_requests_total`, a counter of requests rejected with `429`.
 
 The endpoint's authentication is independent of image read/write policies: `IMAGE_METRICS_AUTH` defaults to `true`, and an API key is required at startup when metrics are enabled with authentication. JSON `tracing` logs separately include request ID, method, normalized route label, status, and duration. This is HTTP-level instrumentation only: the service does not currently export OpenTelemetry traces/metrics or measure image processing/compression and storage operations.
 
@@ -531,7 +531,7 @@ Conceptually:
 ```text
 Client
   |
-  +----> Image Service: request upload authorization
+  +----> File Infrastructure: request upload authorization
   |
   <----+ Presigned URL
   |
@@ -548,7 +548,7 @@ The current implementation does not provide presigned upload flows.
 
 ### Database Integration
 
-Image Service currently does not require a database.
+File Infrastructure currently does not require a database.
 
 A future optional database layer could support:
 
@@ -614,8 +614,8 @@ A migration tool should preserve logical object keys so application-facing image
 Possible commands could eventually include:
 
 ```bash
-image-service migrate-storage
-image-service verify-storage
+file-infrastructure migrate-storage
+file-infrastructure verify-storage
 ```
 
 ---
@@ -625,7 +625,7 @@ image-service verify-storage
 Environment variables are convenient for deployments, but future versions may support a structured configuration file:
 
 ```text
-image-service.toml
+file-infrastructure.toml
 ```
 
 Example direction:
@@ -672,19 +672,19 @@ command-line arguments
 A future CLI may provide:
 
 ```bash
-image-service \
+file-infrastructure \
   --bind 0.0.0.0:3000 \
-  --config ./image-service.toml
+  --config ./file-infrastructure.toml
 ```
 
 Other commands could include:
 
 ```bash
-image-service serve
-image-service validate-config
-image-service migrate-storage
-image-service verify-storage
-image-service inspect
+file-infrastructure serve
+file-infrastructure validate-config
+file-infrastructure migrate-storage
+file-infrastructure verify-storage
+file-infrastructure inspect
 ```
 
 ---

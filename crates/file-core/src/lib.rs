@@ -99,7 +99,7 @@ pub fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         let worker_socket = None;
         let job_runtime = job_scheduler.start(activity, ready_flag);
         lifecycle.set_ready(true);
-        tracing::info!(address = %bind_address, "image service listening");
+        tracing::info!(address = %bind_address, "file infrastructure listening");
         tracing::info!(backend = %config.storage.scheme, "image storage configured");
         #[cfg(all(unix, feature = "workers"))]
         if worker_socket.is_some() {
@@ -132,7 +132,7 @@ pub fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     });
     runtime.shutdown_timeout(Duration::ZERO);
     if let Err(error) = &result {
-        tracing::error!(error = %error, "image service stopped with an error");
+        tracing::error!(error = %error, "file infrastructure stopped with an error");
     }
     result?;
     Ok(())

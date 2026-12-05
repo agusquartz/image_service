@@ -63,13 +63,13 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             BUILD_VERSION=pr-${{ github.event.number }}
-            IMAGE_SERVICE_FEATURES=all
+            FILE_INFRASTRUCTURE_FEATURES=all
           outputs: type=local,dest=dist/${{ matrix.arch }}
           cache-from: type=gha,scope=pr-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=pr-${{ matrix.arch }}
 
       - name: Verify standalone binary artifact
-        run: test -s "dist/${{ matrix.arch }}/image_service"
+        run: test -s "dist/${{ matrix.arch }}/file_infrastructure"
 
       - name: Build container without publishing
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -79,7 +79,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             BUILD_VERSION=pr-${{ github.event.number }}
-            IMAGE_SERVICE_FEATURES=all
+            FILE_INFRASTRUCTURE_FEATURES=all
           cache-from: type=gha,scope=pr-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=pr-${{ matrix.arch }}
 
@@ -91,7 +91,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             BUILD_VERSION=pr-${{ github.event.number }}
-            IMAGE_SERVICE_FEATURES=workers
+            FILE_INFRASTRUCTURE_FEATURES=workers
           cache-from: type=gha,scope=worker-core-pr-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=worker-core-pr-${{ matrix.arch }}
 
@@ -174,7 +174,7 @@ jobs:
           context: .
           target: binary
           platforms: ${{ matrix.platform }}
-          build-args: IMAGE_SERVICE_FEATURES=all
+          build-args: FILE_INFRASTRUCTURE_FEATURES=all
           outputs: type=local,dest=dist/${{ matrix.arch }}
           cache-from: type=gha,scope=release-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=release-${{ matrix.arch }}
@@ -199,7 +199,7 @@ jobs:
           push: true
           build-args: |
             BUILD_VERSION=${{ steps.release.outputs.tag }}
-            IMAGE_SERVICE_FEATURES=all
+            FILE_INFRASTRUCTURE_FEATURES=all
           tags: ghcr.io/${{ github.repository }}:${{ steps.release.outputs.tag }}-linux-${{ matrix.arch }}
           cache-from: type=gha,scope=release-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=release-${{ matrix.arch }}
@@ -222,9 +222,9 @@ jobs:
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
           ARCH: ${{ matrix.arch }}
         run: |
-          install -D "dist/$ARCH/image_service" "dist/image_service-$RELEASE_TAG-linux-$ARCH"
+          install -D "dist/$ARCH/file_infrastructure" "dist/file_infrastructure-$RELEASE_TAG-linux-$ARCH"
           cd dist
-          sha256sum "image_service-$RELEASE_TAG-linux-$ARCH" > "image_service-$RELEASE_TAG-linux-$ARCH.sha256"
+          sha256sum "file_infrastructure-$RELEASE_TAG-linux-$ARCH" > "file_infrastructure-$RELEASE_TAG-linux-$ARCH.sha256"
 
       - name: Name and checksum image-worker binary
         env:
@@ -240,8 +240,8 @@ jobs:
         with:
           name: release-binary-${{ matrix.arch }}
           path: |
-            dist/image_service-${{ steps.release.outputs.tag }}-linux-${{ matrix.arch }}
-            dist/image_service-${{ steps.release.outputs.tag }}-linux-${{ matrix.arch }}.sha256
+            dist/file_infrastructure-${{ steps.release.outputs.tag }}-linux-${{ matrix.arch }}
+            dist/file_infrastructure-${{ steps.release.outputs.tag }}-linux-${{ matrix.arch }}.sha256
             dist/image-worker-${{ steps.release.outputs.tag }}-linux-${{ matrix.arch }}
             dist/image-worker-${{ steps.release.outputs.tag }}-linux-${{ matrix.arch }}.sha256
           if-no-files-found: error
@@ -322,7 +322,7 @@ jobs:
         with:
           tag_name: ${{ steps.release.outputs.tag }}
           files: |
-            dist/image_service-${{ steps.release.outputs.tag }}-linux-arm64
-            dist/image_service-${{ steps.release.outputs.tag }}-linux-arm64.sha256
+            dist/file_infrastructure-${{ steps.release.outputs.tag }}-linux-arm64
+            dist/file_infrastructure-${{ steps.release.outputs.tag }}-linux-arm64.sha256
             dist/image-worker-${{ steps.release.outputs.tag }}-linux-arm64
             dist/image-worker-${{ steps.release.outputs.tag }}-linux-arm64.sha256

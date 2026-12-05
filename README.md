@@ -1,29 +1,47 @@
-# File Infrastructure as a Service
+# File Infrastructure
 
 [![CI](https://github.com/agusquartz/image_service/actions/workflows/ci.yml/badge.svg)](https://github.com/agusquartz/image_service/actions/workflows/ci.yml)
 [![Latest stable release](https://img.shields.io/github/v/release/agusquartz/image_service?display_name=tag&label=latest%20stable%20release)](https://github.com/agusquartz/image_service/releases/latest)
 [![License](https://img.shields.io/github/license/agusquartz/image_service)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)](https://www.rust-lang.org/)
 
-**Self-hosted file infrastructure as a service, with image processing as its first capability.**
+## Make files the easy part.
 
-Run a dedicated instance for one organization, or connect it to a multi-tenant
-ERP that maps each tenant to one or more namespaces. The ERP enforces that
-mapping; Image Service credentials and authorization policies currently apply
-to the whole instance.
+**From upload to retrieval, without the boilerplate.**
 
-Read the [tenant partitioning guide](docs/tenant-partitioning.md) for examples
-and security boundaries.
+Stop rebuilding file handling in every app. Start shipping features.
+
+### How it works
+
+**Deploy. Upload. Retrieve.**
+
+## Quick Start
+
+```bash
+cp .env.example .env
+# Set IMAGE_API_KEY in .env before starting the service.
+cargo run --release
+curl -F "image=@photo.jpg" -H "Authorization: Bearer replace-with-your-api-key" \
+  http://127.0.0.1:3000/api/images/products/845/1
+```
+
+Image processing is available today; additional file processors are planned. The service refuses to start without `IMAGE_API_KEY` under the default private read/write policies. Public reads or fully unprotected access must be explicitly configured with `IMAGE_READ_AUTH=none` and/or `IMAGE_WRITE_AUTH=none`.
+
+## Current Capabilities
+
+Run a dedicated instance for one organization, or connect it to a multi-tenant ERP that maps each tenant to one or more namespaces. The ERP enforces that mapping; API credentials and authorization policies currently apply to the whole instance.
+
+Read the [tenant partitioning guide](docs/tenant-partitioning.md) for examples and security boundaries.
 
 The current image capability validates and decodes uploads with defensive limits, then stores WebP within the configured output-size limit. `IMAGE_OUTPUT_WIDTH` and `IMAGE_OUTPUT_HEIGHT` are maximum dimensions, not an exact canvas: an image that fits both is not enlarged or cropped. For example, 1024×576 fits within the default 1024×1024 bounds and keeps its aspect ratio. If either side exceeds its maximum, the image is center-cropped to the configured aspect ratio and resized down only if needed to fit the bounds. A static WebP that already fits the dimensions and byte limit and needs no orientation transform is preserved as-is.
 
 Storage is provided through OpenDAL. The currently compiled backends are local filesystem and S3/S3-compatible object storage. HTTP handling, application orchestration, processing capabilities, validation, and storage are intentionally separated so additional file processors and storage backends can be added without coupling them to the HTTP layer.
 
-## Why file infrastructure as a service?
+## Why use File Infrastructure?
 
 Applications often need file storage and processing without embedding storage layout, validation, processing, and delivery logic in the main application.
 
-This service provides that responsibility behind an HTTP API. Image handling is the first implemented processing capability:
+File Infrastructure takes on that work. Image handling is the first implemented processing capability:
 
 ```mermaid
 ---
@@ -133,11 +151,26 @@ flowchart TB
 
 Core owns durable job records and stage objects. With the `workers` feature, both synchronous `/api/images/...` requests and durable `/api/image-jobs/...` jobs can dispatch image processing to a separate `image-worker` process; local workers use an authenticated Unix-domain socket, while remote workers connect over HTTPS through a trusted TLS proxy and still authenticate with the worker token. A synchronous request waits for the worker result before responding. An async job still returns `202 Accepted` after durable enqueue and is completed by the scheduler. Builds that include `image-inprocess` can use local processing as a fallback; worker-only builds require a configured worker. The worker writes output to shared storage staging; Core queues a server-side copy job followed by a verification and staging-cleanup job. Video processing and additional worker capabilities are future work.
 
+## Build Variants
+
+The default `images` feature preserves the complete HTTP API and is the supported service build. Cargo features can also produce smaller architecture builds:
+
+```bash
+cargo build --release --locked
+cargo build --release --locked --no-default-features
+cargo build --release --locked --no-default-features --features worker-protocol
+cargo build --release --locked --no-default-features --features workers
+cargo build --release --locked --no-default-features --features all
+cargo build --release --locked --package worker-runtime --bin image-worker
+```
+
+Core-only builds expose health/readiness, optional metrics, and the generic durable internal job catalog. The `images` feature includes the image API and in-process image processor. The `workers` feature includes the image API and authenticated Core worker-dispatch endpoints, without linking `processor-image`; in this worker-only build, configure `IMAGE_WORKERS_ENABLED=true` and run `image-worker` separately. Combining `images,workers` enables in-process fallback as well. Build the separate `image-worker` executable from `worker-runtime`. See [Architecture](docs/architecture.md#cargo-workspace-and-features) and [Background Jobs](docs/jobs.md#remote-image-worker-dispatch).
+
 ## Deployment Model and Production Use
 
-Image Service is designed to run as a dedicated instance for one customer. Each customer can have separate API credentials, service configuration, and storage access. Keeping instances separate helps contain application-level failures and protects customer data from access through another customer's service instance. Shared hosts, clusters, networks, or storage infrastructure can still be common failure points. `namespace` organizes resources inside one customer's instance; it is not an access-control boundary.
+File Infrastructure is designed to run as a dedicated instance for one customer. Each customer can have separate API credentials, service configuration, and storage access. Keeping instances separate helps contain application-level failures and protects customer data from access through another customer's service instance. Shared hosts, clusters, networks, or storage infrastructure can still be common failure points. `namespace` organizes resources inside one customer's instance; it is not an access-control boundary.
 
-The version currently on `main` is used in production by two companies running an ERP developed by the project maintainer. As of November 2026, no production errors or operational problems have been reported. This production experience refers to the version on `main`.
+The earlier Image Service version currently on `main` is used in production by two companies running an ERP developed by the project maintainer. As of November 2026, no production errors or operational problems have been reported. This production experience refers to that earlier version on `main`.
 
 ## Features
 
@@ -179,32 +212,6 @@ The version currently on `main` is used in production by two companies running a
 - Configurable Cache-Control with a 60-second default lifetime.
 - JSON error responses.
 - Backwards-compatible liveness endpoint plus separate liveness and storage-readiness probes.
-
-## Quick Start
-
-```bash
-cp .env.example .env
-cargo run --release
-curl -F "image=@photo.jpg" -H "Authorization: Bearer replace-with-a-long-random-secret" \
-  http://127.0.0.1:3000/api/images/products/845/1
-```
-
-The service refuses to start without `IMAGE_API_KEY` under the default private read/write policies. Public reads or fully unprotected access must be explicitly configured with `IMAGE_READ_AUTH=none` and/or `IMAGE_WRITE_AUTH=none`.
-
-### Cargo feature builds
-
-The default `images` feature preserves the complete HTTP API and is the supported service build. Cargo features can also produce smaller architecture builds:
-
-```bash
-cargo build --release --locked
-cargo build --release --locked --no-default-features
-cargo build --release --locked --no-default-features --features worker-protocol
-cargo build --release --locked --no-default-features --features workers
-cargo build --release --locked --no-default-features --features all
-cargo build --release --locked --package worker-runtime --bin image-worker
-```
-
-Core-only builds expose health/readiness, optional metrics, and the generic durable internal job catalog. The `images` feature includes the image API and in-process image processor. The `workers` feature includes the image API and authenticated Core worker-dispatch endpoints, without linking `processor-image`; in this worker-only build, configure `IMAGE_WORKERS_ENABLED=true` and run `image-worker` separately. Combining `images,workers` enables in-process fallback as well. Build the separate `image-worker` executable from `worker-runtime`. See [Architecture](docs/architecture.md#cargo-workspace-and-features) and [Background Jobs](docs/jobs.md#remote-image-worker-dispatch).
 
 ## API Overview
 
@@ -263,118 +270,32 @@ See the [HTTP API documentation](docs/api.md) for request, response, validation,
 ## Architecture
 
 ```mermaid
----
-config:
-  theme: base
-  look: classic
-  layout: dagre
-  htmlLabels: true
-
-  themeVariables:
-    primaryColor: "#332717"
-    primaryTextColor: "#e0c39d"
-    primaryBorderColor: "#ffffff1a"
-    lineColor: "#a0a0a0"
-    edgeLabelBackground: "#322a2d"
-    fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif"
-    fontSize: "10.5px"
-
-  flowchart:
-    rankSpacing: 60
-    nodeSpacing: 45
-    curve: basis
-
-  themeCSS: |
-    .node rect {
-      fill: #332717;
-      stroke: rgba(255,255,255,0.10);
-      stroke-width: 0.75px;
-      rx: 12px;
-      ry: 12px;
-    }
-
-    .node .label,
-    .node .label p,
-    .node text {
-      color: #e0c39d;
-      fill: #e0c39d;
-      font-size: 10.5px;
-      font-weight: 600;
-    }
-
-    .node .label p {
-      padding: 4.5px 9px;
-      min-width: 210px;
-      box-sizing: border-box;
-      margin: 0;
-    }
-
-    .edgeLabel {
-      background-color: transparent;
-      text-align: center;
-    }
-
-    .edgeLabel p {
-      background-color: #322a2d;
-      color: #e0c39d;
-      border: 0.75px solid #e0c39d;
-      border-radius: 9.75px;
-      padding: 7.5px 18px;
-      min-width: 112.5px;
-      box-sizing: border-box;
-      margin: 0;
-      font-size: 9.75px;
-      font-weight: 600;
-      line-height: 1.5;
-      text-align: center;
-    }
-
-    .edgeLabel .label rect {
-      fill: #322a2d;
-      stroke: #e0c39d;
-      rx: 9.75px;
-      ry: 9.75px;
-    }
-
-    .flowchart-link {
-      stroke: rgba(249,249,247,0.50);
-      stroke-width: 0.75px;
-    }
-
-    .marker {
-      fill: rgba(249,249,247,0.50);
-      stroke: rgba(249,249,247,0.50);
-    }
----
 flowchart TB
-    CLIENT[HTTP clients<br/>ERP, web apps, SDKs, and other services]
-    BINARY[image_service executable]
-    CORE[file-core<br/>Axum API, authentication, request admission<br/>image use cases, storage coordination]
-    CONTRACT[processor-contract<br/>In-process processor interface]
-    IMAGE[processor-image<br/>Decode, validate, and optimize WebP]
-    STORAGE[OpenDAL<br/>Backend-independent storage]
-    LOCAL[Local filesystem]
-    S3[S3-compatible object storage]
-    PROTOCOL[worker-protocol<br/>Versioned job and storage DTOs only]
-    SCHEDULER[Durable job scheduler<br/>SQLite WAL, image processing and system queues]
-    JOBDB[(Persistent job catalog)]
+    classDef primaryNode fill:#332717,color:#e0c39d,stroke:#665642,stroke-width:1px
+    classDef serviceNode fill:#332717,color:#e0c39d,stroke:#665642,stroke-width:1px
+    classDef storageNode fill:#332717,color:#e0c39d,stroke:#665642,stroke-width:1px
 
-    subgraph FUTURE["Future extension — not implemented"]
-        REMOTE[Remote transport<br/>UDS or gRPC]
-        WORKERS[Remote workers<br/>Image, video, document, and blob capabilities]
-        REMOTE --> WORKERS
-    end
+    CLIENT["HTTP clients<br/>ERP, web apps, SDKs, services"]:::primaryNode
+    CORE["File Infrastructure Core<br/>file_infrastructure executable<br/>API, authentication, scheduler"]:::primaryNode
+    INPROC["InProcess adapter<br/>optional image capability"]:::serviceNode
+    CORE_IMAGE["processor-image<br/>image processor library"]:::serviceNode
+    WORKER_ADAPTER["Worker adapter<br/>UDS or HTTPS"]:::serviceNode
+    WORKER["image-worker<br/>separate executable"]:::serviceNode
+    WORKER_IMAGE["processor-image<br/>linked into image-worker"]:::serviceNode
+    STORAGE["OpenDAL storage"]:::serviceNode
+    LOCAL["Local filesystem"]:::storageNode
+    S3["S3-compatible storage"]:::storageNode
+    SCHEDULER["Durable job queues<br/>SQLite WAL"]:::serviceNode
+    JOBDB[("Persistent job catalog")]:::storageNode
 
-    CLIENT -->|HTTP| BINARY --> CORE
-    CORE --> CONTRACT -->|In process| IMAGE
-    IMAGE -->|Processed result| CORE
+    CLIENT -->|HTTP| CORE
+    CORE --> INPROC --> CORE_IMAGE
+    CORE --> WORKER_ADAPTER --> WORKER --> WORKER_IMAGE
     CORE --> STORAGE
+    WORKER -->|shared staging| STORAGE
     STORAGE --> LOCAL
     STORAGE --> S3
-    CORE -->|async image uploads and internal jobs| SCHEDULER --> JOBDB
-    CORE -. "optional Cargo feature: DTOs only" .-> PROTOCOL
-    SCHEDULER -. "future worker dispatch" .-> REMOTE
-    PROTOCOL -. "future transport may use these types" .-> REMOTE
+    CORE --> SCHEDULER --> JOBDB
 ```
 
 Core persists `image.processing` jobs and can dispatch them to the separate `image-worker` process when the `workers` feature is enabled. Local workers use an owner-only Unix-domain socket; workers on other hosts can use the Core HTTP listener. The worker retrieves staged source from Core and writes its result directly to shared storage staging. Core then queues a backend copy job and a dependent verification/cleanup job; image bytes do not pass through Core for final publication. With the `image-inprocess` feature compiled, Core can use its local processor when no compatible worker is available; a worker-only build requires a worker. Synchronous `/api/images/...` requests can also use the worker and wait for completion before replying. The same scheduler handles storage inventory, mutation recovery, verification, maintenance, and read-only policy audit queues when storage usage is enabled. Video and other processor workers are future extensions.

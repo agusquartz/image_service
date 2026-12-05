@@ -1,18 +1,18 @@
 [← Back to README](../README.md)
 
-# Tenant Partitioning Behind an Image Service Instance
+# Tenant Partitioning Behind a File Infrastructure Instance
 
 ## Two different boundaries
 
-Image Service is designed to be deployed as one instance per customer or
+File Infrastructure is designed to be deployed as one instance per customer or
 operating organization. This keeps its API key, storage credentials, settings,
 and application failure boundary dedicated to that deployment.
 
 That deployment can still be used by an ERP or other application that serves
 many of its own tenants. The application may assign one or more namespaces to
-each tenant and include the selected namespace in requests to Image Service.
-This is a logical partitioning convention provided by the application; Image
-Service does not treat namespaces as tenant identities or authorization
+each tenant and include the selected namespace in requests to File Infrastructure.
+This is a logical partitioning convention provided by the application; File
+Infrastructure does not treat namespaces as tenant identities or authorization
 boundaries.
 
 ## Example namespace scheme
@@ -27,7 +27,7 @@ as 32 hexadecimal characters:
 
 ```text
 ERP tenant UUID: 4bd40b2d-a5ca-4e3b-91b7-6308e8d1d621
-Image Service namespace: 4bd40b2da5ca4e3b91b76308e8d1d621
+File Infrastructure namespace: 4bd40b2da5ca4e3b91b76308e8d1d621
 ```
 
 This exactly uses the current 32-character namespace limit. Namespace values
@@ -105,7 +105,7 @@ For an ERP with multiple tenants:
 3. Select and derive one of that tenant's assigned namespaces on the ERP
    backend; do not trust a namespace supplied directly by a browser or other
    untrusted client.
-4. Call Image Service from the ERP backend and keep `IMAGE_API_KEY` there. Do
+4. Call File Infrastructure from the ERP backend and keep `IMAGE_API_KEY` there. Do
    not send the service API key to browsers or tenant applications.
 5. Apply tenant quotas and expose usage reports through the ERP's own
    authorization checks.

@@ -236,7 +236,7 @@ def sample_readiness(urls: list[str]) -> list[dict]:
 
 
 def run_k6(args: argparse.Namespace, output: Path, urls: list[str], monitor_urls: list[str]) -> int:
-    secret_directory = tempfile.TemporaryDirectory(prefix="image-service-k6-")
+    secret_directory = tempfile.TemporaryDirectory(prefix="file-infrastructure-k6-")
     secret_path = Path(secret_directory.name) / "api-key"
     secret_path.write_text(args.api_key)
     secret_path.chmod(0o600)
