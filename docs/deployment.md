@@ -259,6 +259,11 @@ dependencies stay out of the deployable image:
    Distroless runtime image. It runs as the non-root Distroless user and does
    not include a shell, package manager, Rust toolchain, or source tree.
 
+The Core and worker use Distroless `base-nossl`: both use Rustls for TLS and do
+not need OpenSSL at runtime. The builder copies the required `libgcc_s` runtime
+library into the image explicitly. This keeps unrelated OpenSSL packages out
+of the runtime image and reduces its scanned package set.
+
 Docker only includes the final target's filesystem layers in the resulting
 image. BuildKit may retain builder layers in its local cache, but those cached
 layers are not shipped to a registry with the runtime image. This reduces the
