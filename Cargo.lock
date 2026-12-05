@@ -555,6 +555,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "file_infrastructure"
+version = "0.1.0"
+dependencies = [
+ "dotenvy",
+ "file-core",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1047,14 +1055,6 @@ checksum = "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
 dependencies = [
  "byteorder-lite",
  "quick-error",
-]
-
-[[package]]
-name = "image_service"
-version = "0.1.0"
-dependencies = [
- "dotenvy",
- "file-core",
 ]
 
 [[package]]
