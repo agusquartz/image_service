@@ -196,7 +196,7 @@ mod tests {
     use super::*;
 
     use axum::routing::get;
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "workers"))]
     use std::os::unix::fs::PermissionsExt;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -318,7 +318,7 @@ mod tests {
         let _ = time::timeout(Duration::from_millis(250), request_task).await;
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "workers"))]
     #[tokio::test]
     async fn worker_socket_is_owner_only_and_does_not_replace_regular_files() {
         let temp = tempfile::tempdir().unwrap();
