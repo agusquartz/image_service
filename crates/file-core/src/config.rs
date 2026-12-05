@@ -70,7 +70,7 @@ pub const MAX_PRESIGN_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// through handlers or services.
 #[derive(Clone)]
 pub struct AppConfig {
-    /// HTTP address on which the image service will listen.
+    /// HTTP address on which the file infrastructure will listen.
     pub bind_address: String,
 
     pub storage: StorageConfig,

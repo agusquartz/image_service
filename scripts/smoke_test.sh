@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_dir="$(cd -- "$script_dir/.." && pwd)"
-image_name="${1:-image-service:phase1}"
+image_name="${1:-file-infrastructure:phase1}"
 image_file="${2:-$repo_dir/TEST_IMAGE_ORIGINAL.png}"
 
 if ! command -v docker >/dev/null 2>&1; then
@@ -127,7 +127,7 @@ start_service() {
     metrics_auth_required=true
     local -a args=(docker run --detach --rm --read-only)
     if [[ "$auth_mode" == "max-slots" ]]; then
-        storage_volume="image-service-smoke-$$-$RANDOM"
+        storage_volume="file-infrastructure-smoke-$$-$RANDOM"
         docker volume create --driver local \
             --opt type=tmpfs --opt device=tmpfs \
             --opt o=rw,nosuid,size=64m,uid=65532,gid=65532,mode=0755 \
@@ -444,7 +444,7 @@ PY
     else
         expect_status 200 "$tmp_dir/unauthenticated-metrics" "$base_url/metrics"
     fi
-    grep -q '^image_service_http_requests_total' "$tmp_dir/metrics" \
+    grep -q '^file_infrastructure_http_requests_total' "$tmp_dir/metrics" \
         || fail "metrics endpoint omitted HTTP request counters"
     curl --silent --dump-header "$tmp_dir/health.headers" --output /dev/null "$base_url/health"
     local request_id
@@ -772,7 +772,7 @@ from urllib.parse import urlsplit
 
 base, api_key, image_path = sys.argv[1:]
 url = urlsplit(base)
-boundary = "image-service-no-hints-boundary"
+boundary = "file-infrastructure-no-hints-boundary"
 with open(image_path, "rb") as image_file:
     image = image_file.read()
 body = (
@@ -1004,7 +1004,7 @@ echo "PASS: independent read/write rate limits return 429 with Retry-After"
 
 start_service metrics-public
 expect_status 200 "$tmp_dir/public-metrics-no-token" "$base_url/metrics"
-grep -q '^image_service_http_requests_total' "$tmp_dir/public-metrics-no-token" \
+grep -q '^file_infrastructure_http_requests_total' "$tmp_dir/public-metrics-no-token" \
     || fail "public metrics endpoint omitted HTTP request counters"
 stop_service
 echo "PASS: IMAGE_METRICS_AUTH=false permits metrics scraping without an API key"
@@ -1027,4 +1027,4 @@ status="$(cat "$tmp_dir/shutdown-upload.status")"
 [[ "$status" == 201 ]] || fail "in-flight request returned HTTP $status during graceful Docker stop"
 echo "PASS: Docker SIGTERM drained an active upload within the configured stop grace period"
 
-echo "All Image Service smoke tests passed. Containers used volatile tmpfs storage only."
+echo "All File Infrastructure smoke tests passed. Containers used volatile tmpfs storage only."
