@@ -21,8 +21,9 @@ file-core
 
 The `workers` Cargo feature lets Core dispatch both synchronous image requests
 and durable image jobs to a separate `image-worker` process using authenticated
-HTTP control messages. Synchronous requests await the worker result before
-responding; durable jobs retain Core-owned job state and retry behavior. Core owns
+HTTP control messages. Local workers use an owner-restricted UDS; remote workers
+use verified HTTPS through a trusted TLS proxy. Synchronous requests await the
+worker result before responding; durable jobs retain Core-owned job state and retry behavior. Core owns
 the SQLite/WAL job record, lease, retry policy, and staged source. The worker
 writes its output to shared storage under a per-attempt staging key; Core then
 queues one durable job to copy it to the final key and a dependent job to
@@ -37,7 +38,9 @@ storage usage is enabled. Explicit `/api/image-jobs/...` endpoints also stage
 source uploads and enqueue durable image-processing jobs; the existing
 `/api/images/...` contract remains synchronous regardless of whether image
 processing runs in Core or in a separate worker. Video and other processor
-workers, mutual TLS, and cross-Core coordination remain future work.
+workers, TLS termination inside Core, and cross-Core coordination remain future
+work. A remote worker may present a client certificate for validation at the
+TLS proxy; Core still requires its worker bearer token.
 
 The project should remain simple where possible. New abstractions should be introduced only when they solve a real deployment or application requirement.
 
@@ -85,15 +88,15 @@ Processing profiles            yes (optional namespace-specific WebP settings)
 Runtime processing policy      yes (profiles override input/output byte limits and dimensions; omitted fields inherit global settings and built-in defaults)
 Cargo workspace                yes (Core, processor contract, image processor, worker protocol, and image-worker runtime crates; default image build remains compatible)
 Selective feature builds       yes (image API by default; Core-only, protocol-only, and worker-dispatch variants)
-Remote image workers           yes (optional durable async dispatch over local UDS or remote HTTP; Core owns persistence, retries, copy publication, verification, and staging cleanup)
-Linux Docker distribution       implemented and PR builds verified for amd64/arm64; versioned GHCR publication awaits the next release
-Linux release binaries          automated amd64/arm64 Core and worker builds with checksums; published v0.1.0 baseline contains only the amd64 Core binary
-Version-triggered releases      yes (version bump on main; Docker publication dispatched after release creation)
+Remote image workers           yes (optional sync and durable-async dispatch over local UDS or verified remote HTTPS; Core owns persistence, retries, publication, verification, and cleanup)
+Linux Docker distribution       amd64/arm64 images build in PR checks; versioned GHCR publication is configured and awaits the next version tag
+Linux release binaries          amd64/arm64 Core and worker artifacts with checksums are configured; published v0.1.0 baseline contains only the amd64 Core binary
+Version-triggered releases      configured for version changes on main; the next versioned release and GHCR publication have not yet been exercised
 ```
 
 S3-compatible storage can be configured for providers such as MinIO and Cloudflare R2 using provider-specific endpoint and credential settings.
 
-The Docker phase has passed local ARM64 and emulated AMD64 container smoke tests against LocalFS and MinIO. PR #7 was merged into `develop` as `7be9d7d`; GitHub Actions successfully built and verified standalone binaries and containers for Linux `amd64` and `arm64`, and the Rust CI workflow passed. Publication jobs were correctly skipped for the pull request. The remaining verification is to bump the package version deliberately for the next release and confirm that the release workflow publishes the binaries, checksums, and multi-architecture GHCR image. `Cargo.toml` remains at `0.1.0` because that version records the production baseline.
+The Docker implementation has passed LocalFS and MinIO smoke tests, including Linux ARM64 and emulated AMD64 containers. Pull-request workflows build Core and worker binaries and runtime images for Linux `amd64` and `arm64`; publication is intentionally limited to versioned releases. The published `v0.1.0` remains the standalone AMD64 production baseline. Before promoting this development line as a release, update the package version deliberately, then verify the release workflow's Linux artifacts, checksums, and multi-architecture GHCR publication.
 
 Storage is implemented through OpenDAL.
 
@@ -164,7 +167,7 @@ foreground quiet periods, and checkpoints each object in SQLite. Results expose
 compliant, violating, changed, and inspection-error counts; findings are
 paginated and retained in the storage catalog. The audit checks WebP format,
 animation, output dimensions and bytes, invalid content, and inventory-to-read
-changes. It never repairs or rewrites objects. See [HTTP API](docs/api.md#storage-policy-audits), [jobs](docs/jobs.md#registered-work), and [security](docs/security.md#storage-usage-reporting).
+changes. It never repairs or rewrites objects. See [HTTP API](docs/api.md#storage-policy-audits), [jobs](docs/jobs.md#registered-work), and [security](docs/security.md#customer-isolation).
 
 ## Implemented: Asynchronous Image Processing
 
@@ -181,11 +184,15 @@ are persistent. See [API](docs/api.md#asynchronous-image-processing),
 [jobs](docs/jobs.md#asynchronous-image-upload-pipeline), and
 [configuration](docs/configuration.md#durable-internal-job-scheduler).
 
-## Future Features
+## Future Features and Current Behavior Notes
 
-This section lists only work that is not implemented. Existing namespace processing profiles, storage usage inventory, cache validators, HTTP metrics, authentication, resource operations, and storage backends are documented under Current Capabilities and the implemented sections above.
+The sections below record current behavior where it provides context, then list
+only remaining work. Implemented APIs and capabilities are not future work;
+the `Current Capabilities` table and notes in each section state what is
+available today.
 
-The items below describe planned architectural directions rather than functionality that should be assumed to exist today.
+Only the explicitly marked future work below is planned; current-behavior notes
+are included to make each remaining gap clear.
 
 ---
 
@@ -201,9 +208,12 @@ Possible future improvements include:
 - Storage migration tooling.
 - Storage validation commands.
 - Per-namespace storage policies.
-- Storage observability.
+- Storage-backend latency and failure telemetry beyond current usage inventory
+  and HTTP-level metrics.
 - Storage quotas.
-- Object prefixes.
+- More flexible prefix and per-namespace storage routing. The OpenDAL backend
+  root/prefix can already be configured instance-wide through
+  `IMAGE_STORAGE_ROOT`.
 - Storage lifecycle integration.
 - Credential-management improvements.
 
@@ -302,7 +312,7 @@ The upload pipeline normalizes source orientation, leaves images within both max
 
 ---
 
-### Delete Operations
+### Delete Operations: Implemented Behavior
 
 Implemented:
 
@@ -315,7 +325,7 @@ The operation uses the OpenDAL-backed `ImageStore`, follows `IMAGE_WRITE_AUTH` (
 
 POST, PUT, slot DELETE, and resource DELETE are coordinated per resource inside one service process. Uploads capture resource and slot generations before reading the body; a later delete invalidates an earlier upload so it cannot recreate deleted content after the delete completes. A known duplicate POST is rejected before image parsing, while a final conditional storage write still handles races between concurrent POST requests. Concurrent successful PUTs are ordered by storage publication; the last successful commit determines the stored image. This coordination is in memory, so it does not persist or recover jobs after a restart and does not coordinate separate replicas.
 
-### Resource Listing and HEAD
+### Resource Listing and HEAD: Implemented Behavior
 
 Implemented APIs:
 
@@ -326,13 +336,11 @@ HEAD /api/images/{namespace}/{resource_id}/{slot}
 
 Resource listing returns existing WebP slots in ascending order. HEAD uses storage `stat` and returns content type and length without reading image bytes.
 
-The storage layer could delegate deletion to OpenDAL independently of the selected backend.
-
 Logical deletion could be introduced separately if ownership, auditing, or retention requirements eventually require metadata persistence.
 
 ---
 
-### Resource-Level Operations
+### Resource-Level Operations: Implemented Behavior
 
 Implemented APIs:
 
@@ -350,11 +358,11 @@ OpenDAL handles the filesystem directory and object-storage prefix semantics ins
 
 ---
 
-### Presigned Read URLs
+### Presigned Read URLs: Implemented Behavior
 
 Implemented at `POST /api/images/{namespace}/{resource_id}/{slot}/presign`. The endpoint signs GET only, uses `IMAGE_PRESIGN_TTL_SECONDS` (default 3600, maximum 604800), and checks OpenDAL's `presign_read` capability. Filesystem storage returns `501 Not Implemented`; presigned writes remain out of scope because they would bypass image processing.
 
-### Metadata
+### Metadata: Current API and Future Persistence
 
 On-demand image information is implemented at `GET /api/images/{namespace}/{resource_id}/{slot}/info`. It returns WebP dimensions, size, ETag, and Last-Modified when available. Durable metadata persistence and source-format history remain future work.
 
@@ -384,7 +392,7 @@ Possible implementations include:
 
 ---
 
-### Cache Configuration
+### Cache Configuration: Implemented Behavior and Future Versioned URLs
 
 Image GET and HEAD support ETag/Last-Modified when storage provides them, conditional requests (`If-None-Match`, `If-Modified-Since`) that can return `304 Not Modified`, and single byte ranges with `If-Range`. Valid ranges return `206 Partial Content`; unsatisfiable ranges return `416 Range Not Satisfiable`; unsupported/malformed range sets fall back to `200 OK`. GET streams from an OpenDAL reader in bounded chunks and asks storage for only the requested interval. It does not collect the full object in a `Vec`. `IMAGE_MAX_DOWNLOADS_IN_FLIGHT` (default 64) bounds simultaneous response streams per instance; `IMAGE_DOWNLOAD_STREAM_CHUNK_BYTES` (default 256 KiB) sets the chunk target. Storage ETags conditionally pin reads when supported. LocalFS opens under the resource lock after rechecking metadata, and the file handle remains tied to that file across atomic replacement. Backends without ETag do not hash the complete body just to produce a validator; ETag can be absent and Last-Modified is returned when available. Cache responses default to 60 seconds, public when `IMAGE_READ_AUTH=none` and private when reads require authentication. `IMAGE_CACHE_TTL_SECONDS=0` disables storage with `no-store`; `IMAGE_CACHE_CONTROL` overrides the full policy. `immutable` remains inappropriate for mutable slot URLs.
 
@@ -421,6 +429,11 @@ application callback / policy service
 
 Authorization could also become namespace-aware.
 
+Remote-worker client certificates can currently be validated by a trusted TLS
+proxy. That protects the worker control connection; File Infrastructure does
+not terminate TLS or implement client-certificate authentication for its own
+public API.
+
 ---
 
 ### Per-Namespace Policies Beyond Processing Profiles
@@ -444,7 +457,7 @@ Possible future namespace-specific configuration:
 
 ---
 
-### Configurable Slot Limits
+### Configurable Slot Limits: Implemented Behavior
 
 Implemented as the global `IMAGE_MAX_SLOTS` setting. It defaults to `5` and accepts `1..=255`. It limits creation: POST cannot create above the configured maximum; PUT may replace an existing higher slot but cannot create one. GET, HEAD, info, presign, list, and DELETE continue to work for existing slots above the setting. Resource listings report `max_creatable_slot`. Namespace-specific slot limits remain future work.
 
@@ -489,7 +502,7 @@ The current per-process rate limiter does not share counters across replicas and
 
 ---
 
-### Remote Worker Execution
+### Remote Worker Execution: Implemented Behavior and Remaining Work
 
 Core can execute image processing locally or dispatch synchronous
 `/api/images/...` requests and durable `/api/image-jobs/...` work to separately
@@ -515,10 +528,12 @@ workers require HTTPS and verify the server certificate; an optional client
 certificate can authenticate them to a trusted TLS proxy. The Core listener is
 plain HTTP and must be reachable only from that proxy, while the separate
 bearer token remains required. Worker heartbeats, capped reconnect backoff,
-and re-registration after Core restarts support transient failures. Native TLS
+and re-registration after Core restarts support transient failures. TLS
 termination in Core, per-job storage credentials, cross-Core coordination,
-shared workers serving multiple Core instances, and workers for
-video/document/blob processors remain future work.
+shared workers serving multiple Core instances, and workers for video,
+document, and other processors remain future work. The proxy-validated client
+certificate does not make Core a native TLS server or replace the worker bearer
+token.
 
 ---
 
@@ -548,20 +563,27 @@ The current implementation does not provide presigned upload flows.
 
 ### Database Integration
 
-File Infrastructure currently does not require a database.
+File Infrastructure currently requires embedded SQLite/WAL for durable job
+state. The storage inventory/catalog is optional and uses a separate SQLite
+database. The service does not require an external database server or a
+customer-owned relational database. A future external/shared database
+integration could support cross-Core coordination or customer-owned metadata
+such as:
 
-A future optional database layer could support:
-
-- Image metadata.
+- Durable per-image metadata beyond the on-demand information endpoint and
+  current inventory fields.
 - Ownership.
-- Audit trails.
+- Customer-owned audit trails.
 - Logical deletion.
-- Processing state.
+- Cross-Core processing state; current job state is local to one Core in
+  SQLite/WAL.
 - Deduplication.
 - Reference counting.
 - Expiration policies.
 
-Image binaries should normally continue to live in object storage or filesystem storage rather than a relational database unless a deployment has a specific reason to do otherwise.
+Image binaries should normally continue to live in object storage or filesystem
+storage rather than a relational database unless a deployment has a specific
+reason to do otherwise.
 
 ---
 
@@ -764,18 +786,18 @@ while making deployment-specific behavior configurable.
 
 ## Possible Future Workspace Expansion
 
-The first workspace boundary is in place. New processor families and the
-runtime worker transport can be added as separate members when implemented:
+The first workspace boundary and the image-worker runtime are implemented.
+New processor families can be added as separate members when implemented:
 
 ```text
 crates/
 ├── file-core/                  # implemented
 ├── processor-contract/         # implemented
 ├── processor-image/            # implemented
-├── worker-protocol/            # versioned DTOs implemented
+├── worker-protocol/            # versioned DTOs and worker contracts
+├── worker-runtime/             # image-worker executable and Core polling
 ├── processor-video/            # future, when required
-├── processor-document/         # future, when required
-└── worker-runtime/              # image-worker executable and Core polling
+└── processor-document/         # future, when required
 ```
 
 If storage construction becomes sufficiently complex, a dedicated infrastructure crate or module could be introduced:
