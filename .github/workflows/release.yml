@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version in Cargo.toml to release (for the initial baseline)
+        description: Version in Cargo.toml to publish manually
         required: true
         type: string
 
