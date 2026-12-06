@@ -149,7 +149,7 @@ flowchart TB
     REMOTE -. future transport .-> OTHER_WORKERS
 ```
 
-Core owns durable job records and stage objects. With the `workers` feature, both synchronous `/api/images/...` requests and durable `/api/image-jobs/...` jobs can dispatch image processing to a separate `image-worker` process; local workers use an authenticated Unix-domain socket, while remote workers connect over HTTPS through a trusted TLS proxy and still authenticate with the worker token. A synchronous request waits for the worker result before responding. An async job still returns `202 Accepted` after durable enqueue and is completed by the scheduler. Builds that include `image-inprocess` can use local processing as a fallback; worker-only builds require a configured worker. The worker writes output to shared storage staging; Core queues a server-side copy job followed by a verification and staging-cleanup job. Video processing and additional worker capabilities are future work.
+Core owns durable job records and staging. The default build runs `processor-image` in-process; with the `workers` feature, synchronous `/api/images/...` requests and durable `/api/image-jobs/...` jobs can dispatch to a separate `image-worker`. Local workers use an authenticated Unix-domain socket. Remote workers use HTTPS through a trusted TLS proxy, with the worker token checked by Core and an optional client certificate checked by the proxy. Synchronous requests wait for the worker result; image jobs return `202 Accepted` after durable enqueue. Core remains responsible for durable job state and publishes worker output through separate copy and verification/cleanup jobs. Video and other processor capabilities are not implemented yet.
 
 ## Build Variants
 
@@ -170,7 +170,7 @@ Core-only builds expose health/readiness, optional metrics, and the generic dura
 
 File Infrastructure is designed to run as a dedicated instance for one customer. Each customer can have separate API credentials, service configuration, and storage access. Keeping instances separate helps contain application-level failures and protects customer data from access through another customer's service instance. Shared hosts, clusters, networks, or storage infrastructure can still be common failure points. `namespace` organizes resources inside one customer's instance; it is not an access-control boundary.
 
-The earlier Image Service version currently on `main` is used in production by two companies running an ERP developed by the project maintainer. As of November 2026, no production errors or operational problems have been reported. This production experience refers to that earlier version on `main`.
+The published `v0.1.0` production-baseline release, under the earlier Image Service name, is used by two companies running an ERP developed by the project maintainer. In the maintainer's last report, in November 2026, no production errors or operational problems had been reported. This report refers to `v0.1.0`, not to the newer, unreleased development architecture.
 
 ## Features
 
@@ -182,7 +182,7 @@ The earlier Image Service version currently on `main` is used in production by t
 - Resource image listing, HEAD metadata checks, and idempotent deletion.
 - POST creates only in an unused slot; PUT creates or replaces the complete image.
 - Optional durable asynchronous image processing through `/api/image-jobs/...`; existing `/api/images/...` routes remain synchronous.
-- Optional separate image-worker processes for synchronous image requests and durable async jobs over local UDS or remote HTTP, with Core-owned SQLite/WAL job state and retry recovery for durable jobs.
+- Optional separate image-worker processes for synchronous image requests and durable async jobs over local UDS or remote HTTPS, with Core-owned SQLite/WAL job state and retry recovery for durable jobs.
 - Optional Tus resumable uploads and storage-backed HTTP `Range` downloads.
 - Independent bearer-token policies for reads and writes; both are protected by default.
 - Per-source-IP read/write rate limits with `429` responses and `Retry-After`; clients behind one NAT/proxy share the budget.
@@ -298,7 +298,7 @@ flowchart TB
     CORE --> SCHEDULER --> JOBDB
 ```
 
-Core persists `image.processing` jobs and can dispatch them to the separate `image-worker` process when the `workers` feature is enabled. Local workers use an owner-only Unix-domain socket; workers on other hosts can use the Core HTTP listener. The worker retrieves staged source from Core and writes its result directly to shared storage staging. Core then queues a backend copy job and a dependent verification/cleanup job; image bytes do not pass through Core for final publication. With the `image-inprocess` feature compiled, Core can use its local processor when no compatible worker is available; a worker-only build requires a worker. Synchronous `/api/images/...` requests can also use the worker and wait for completion before replying. The same scheduler handles storage inventory, mutation recovery, verification, maintenance, and read-only policy audit queues when storage usage is enabled. Video and other processor workers are future extensions.
+Core persists `image.processing` jobs and can dispatch them to the separate `image-worker` process when the `workers` feature is enabled. Local workers use an owner-only Unix-domain socket; workers on other hosts connect over verified HTTPS through a trusted TLS proxy. The worker retrieves staged source from Core and writes its result directly to shared storage staging. Core then queues a backend copy job and a dependent verification/cleanup job; image bytes do not pass through Core for final publication. With the `image-inprocess` feature compiled, Core can use its local processor when no compatible worker is available; a worker-only build requires a worker. Synchronous `/api/images/...` requests can also use the worker and wait for completion before replying. The same scheduler handles storage inventory, mutation recovery, verification, maintenance, and read-only policy audit queues when storage usage is enabled. Video and other processor workers are future extensions.
 
 The core rule is simple:
 
@@ -377,7 +377,7 @@ Processing profiles are optional. With no profile assigned, the current global e
 
 Opt-in Tus resumable upload sessions and HTTP byte-range downloads are documented in the [API guide](docs/api.md). Tus is disabled by default; its SQLite database stores session state, offsets and checksums while confirmed chunks live in durable OpenDAL staging. GET streams bounded chunks from storage, and supported `Range` requests read only the requested byte interval. Stream concurrency and chunk size are configurable per instance.
 
-Application logs are structured JSON written to stdout. The `level` field uses Rust tracing levels (`ERROR`, `WARN`, `INFO`, `DEBUG`, `TRACE`); `RUST_LOG` controls filtering and defaults to `info`. The service does not write or rotate log files: configure retention in Docker or the deployment platform's log collector. See [Configuration](docs/configuration.md#rust_log) for details.
+Application logs are structured JSON written to stdout. The `level` field uses Rust tracing levels (`ERROR`, `WARN`, `INFO`, `DEBUG`, `TRACE`); `RUST_LOG` controls filtering and defaults to `info`. The service does not write or rotate log files: configure retention in Docker or the deployment platform's log collector. See [Configuration](docs/configuration.md#log-filtering-and-retention) for details.
 
 See [Configuration](docs/configuration.md).
 
@@ -408,7 +408,7 @@ Implemented capabilities are listed above and documented in the linked guides. R
 - More image operations; profiles already apply input/output limits and maximum output dimensions by namespace. Future per-namespace policy work means auth, formats, slot limits, storage routing, quotas, and retention.
 - Distributed rate limiting and per-namespace quotas; current rate limits are in-memory per process.
 - OpenTelemetry and image-processing/storage metrics; current `/metrics` covers HTTP request counts, HTTP duration, and rate-limited requests only.
-- Mutual TLS and cross-Core worker coordination; local workers use UDS and remote workers currently use a trusted private HTTP network.
+- Native TLS termination in Core and cross-Core worker coordination; remote workers currently use verified HTTPS through a trusted TLS proxy, with optional client-certificate validation at that proxy.
 - Direct-to-object-storage uploads.
 - Persistent metadata, deduplication, content addressing, and storage migration tooling.
 - Structured configuration files and a command-line configuration interface.

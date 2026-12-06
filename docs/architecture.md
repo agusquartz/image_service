@@ -33,7 +33,7 @@ crates/
 │   │   └── transfers.rs            # Upload/download admission and timeouts
 │   ├── router.rs
 │   ├── state.rs
-│   ├── images/                   # Image API and storage adapters; enabled by `images`
+│   ├── images/                   # Image API and storage adapters; enabled by `image-api`
 │   ├── worker_dispatch.rs        # Image worker adapter; protocol payloads stay generic
 │   └── storage_usage/            # Catalog, HTTP API, system jobs, view counts, tests
 ├── processor-contract/src/       # Generic processor request/result contract
@@ -105,8 +105,9 @@ reprocessed in low-priority jobs with conditional publication and post-write
 verification. With the `workers` feature, Core exposes authenticated
 registration, long-poll, staged-input, and result routes for `image-worker`.
 On the same host, it serves only these routes over an owner-only Unix-domain
-socket. For a remote worker, Core can expose the same HTTP routes on its TCP
-listener when no socket path is configured. The separate worker runtime fetches
+socket. For a remote worker, Core exposes the same HTTP routes on its TCP
+listener when no socket path is configured; the worker connects over verified
+HTTPS through a trusted TLS proxy. The separate worker runtime fetches
 input from Core and writes processed output to shared LocalFS/S3-compatible
 storage staging. Core keeps durable job state, then queues one job to copy the
 staged output to its final key and another to verify object sizes and delete

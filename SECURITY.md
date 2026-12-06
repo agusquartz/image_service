@@ -2,14 +2,14 @@
 
 ## Supported Versions
 
-The project has a published production-baseline release, `v0.1.0`, under its
-earlier Image Service name. Security fixes are provided for the latest stable
-release line and the current `main` branch.
+The published `v0.1.0` production-baseline release uses the earlier Image
+Service name. Security fixes are provided for the latest stable release line;
+changes on unreleased branches receive best-effort review before release.
 
 | Version | Supported |
 | --- | --- |
 | Latest stable release line (`v0.1.x`, currently `v0.1.0`) | Yes |
-| `main` (unreleased development) | Best effort |
+| Unreleased branches (`main` and `develop`) | Best effort |
 | Older release lines, snapshots, or commits | No |
 
 Users should upgrade to the latest stable release to receive security fixes.
@@ -91,9 +91,9 @@ review; a justified exception must be narrow, documented, and include a reason
 and removal condition.
 
 The same CI workflow builds the Core and worker runtime containers, scans
-operating-system and crate packages with Trivy, and fails for fixed or unfixed
-Critical/High findings only when a fix is available (`ignore-unfixed` is
-enabled). It also generates an SPDX JSON SBOM for each exact runtime image and
+operating-system and crate packages with Trivy, and fails on Critical/High
+findings when a fix is available (`ignore-unfixed` is enabled). It also
+generates an SPDX JSON SBOM for each exact runtime image and
 uploads both as 30-day Actions artifacts. These are CI artifacts, not signed
 release attestations, and they are not published as container tags.
 

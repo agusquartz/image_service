@@ -36,11 +36,13 @@ until their records are migrated or safely retired.
 
 The scheduler/catalog and rate limits are local to one Core process. Multiple
 Core instances can be deployed as isolated instances, but they do not share a
-job catalog or coordinate leases. Workers currently attach to one configured
-Core and use the same storage backend. Introduce shared scheduling, remote
-workers, distributed quotas, or a different database only when measured
-requirements justify the extra consistency and operational model. Do not infer
-horizontal coordination from object-storage sharing alone.
+job catalog or coordinate leases. A worker currently attaches to one configured
+Core and uses the same storage backend; UDS supports same-host workers and
+verified HTTPS through a trusted TLS proxy supports remote workers. This worker
+transport does not make the scheduler distributed. Consider shared scheduling,
+workers serving multiple Cores, distributed quotas, or a different database
+only when measured requirements justify the added consistency and operational
+model. Do not infer horizontal coordination from object-storage sharing alone.
 
 ## Internal module growth
 

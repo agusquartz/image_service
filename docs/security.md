@@ -111,7 +111,9 @@ Core. Worker endpoints bypass the public per-IP rate limiter because they
 authenticate with this token and use a private transport. When public image
 routes share the hostname, configure the proxy or firewall to allow
 `/internal/workers/*` only from the worker VPN/network while leaving the public
-image routes under their normal policy; see [Deployment](deployment.md#durable-internal-job-scheduler).
+image routes under their normal policy; see [Deployment](deployment.md#running-from-source)
+for proxy examples and [Background Jobs](jobs.md#remote-image-worker-dispatch)
+for worker transport details.
 
 Workers are trusted code within the deployment boundary: a worker can read
 staged image input and write processing output for its assigned jobs under the
@@ -122,14 +124,14 @@ Core does not download and independently hash the output; it trusts the worker
 and confirms backend copy success plus matching destination/staging byte lengths
 before deleting temporary output. Core owns the durable job record and queues
 the final copy and separate verify/delete steps. Treat workers and their
-storage credentials as trusted deployment components. The
-The current Core does not terminate TLS itself. Do not expose its worker routes
-directly to the public internet: use a trusted TLS proxy with network isolation,
-and configure mutual TLS there if worker-specific certificate identity is
-required. Core and workers still use the shared bearer token as application
-authorization. Workers also need access to the same configured storage backend;
-storage credentials are deployment-level credentials and are not scoped per
-assignment by the service.
+storage credentials as trusted deployment components. Core does not terminate
+TLS itself. Do not expose its worker routes directly to the public internet:
+use a trusted TLS proxy with network isolation, and configure client-certificate
+validation there if worker-specific certificate identity is required. Core and
+workers still use the shared bearer token as application authorization.
+Workers also need access to the same configured storage backend; storage
+credentials are deployment-level credentials and are not scoped per assignment
+by the service.
 
 Storage usage reporting is opt-in through `IMAGE_STORAGE_USAGE_ENABLED`. When
 enabled, all `/api/storage/*` usage, view-count, reconciliation, and audit endpoints always

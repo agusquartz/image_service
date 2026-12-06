@@ -369,6 +369,12 @@ IMAGE_STORAGE_SCHEME=s3
 
 with a custom endpoint when required.
 
+`IMAGE_STORAGE_ROOT` maps to OpenDAL's backend root option for both filesystem
+and S3 storage. For S3, it acts as an object-key prefix inside the configured
+bucket; for filesystem storage, it is the local root directory. Core and any
+image workers that share storage must use compatible scheme, bucket/endpoint,
+and root settings so they address the same objects.
+
 ---
 
 ## Filesystem Storage
@@ -814,7 +820,7 @@ Set to `true` to expose Prometheus metrics at `GET /metrics`. Defaults to `false
 
 Controls whether `GET /metrics` requires `Authorization: Bearer <IMAGE_API_KEY>`. Defaults to `true`. When metrics are enabled and authentication is required, startup fails unless `IMAGE_API_KEY` is configured. Set this to `false` only when a trusted network, firewall, or proxy already protects the endpoint. This setting is independent of `IMAGE_READ_AUTH` and `IMAGE_WRITE_AUTH`; disabling it makes metrics public even if image reads and writes remain protected.
 
-### `RUST_LOG`
+### Log filtering and retention
 
 Controls the `tracing` log filter. Logs are structured JSON written to stdout. Each event has fields such as a timestamp, a `level`, and a `message`; request completion events also include the request ID, method, route label, status, and duration. There are no bracketed prefixes like `[WARNING]` or `[DEBUG]`: severity is represented in the JSON `level` field. Rust tracing levels are `ERROR`, `WARN`, `INFO`, `DEBUG`, and `TRACE` (`WARN` is used instead of `WARNING`). The default filter is `info`; for example, `RUST_LOG=file_core=debug` enables debug events from the Core crate.
 

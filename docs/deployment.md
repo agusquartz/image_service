@@ -36,7 +36,7 @@ The service is a self-hosted server application and is not intended to be publis
 
 Deploy one File Infrastructure instance for each customer or operating organization. Give each instance its own API key, configuration, and storage credentials; use a separate filesystem location or bucket/prefix as appropriate. This separates customer data and helps keep application failures, configuration changes, and maintenance within that deployment. An ERP can serve multiple ERP tenants through its dedicated instance by assigning one or more stable namespaces to each tenant, for example separate namespaces for products and user profiles. Namespaces are only logical partitions: File Infrastructure does not authorize by namespace, and the instance API key covers all namespaces. The ERP must authenticate users and derive the selected namespace in its backend. See [Tenant Partitioning](tenant-partitioning.md) for examples and security limits. If deployments share a host, cluster, network, or storage system, those remain shared failure and security dependencies.
 
-The version currently on `main` is used in production by two companies running an ERP developed by the project maintainer. As of November 2026, no production errors or operational problems have been reported for that version.
+The published `v0.1.0` production-baseline release, under the earlier Image Service name, is used by two companies running an ERP developed by the project maintainer. In the maintainer's last report, in November 2026, no production errors or operational problems had been reported for that release.
 
 ---
 
@@ -200,7 +200,7 @@ copy, stat, and delete result objects and write canonical image keys. The
 storage volume/bucket and Core's job database must be persistent for accepted
 jobs to survive restarts.
 
-Versioned releases publish the worker container separately as
+The configured release workflow publishes the worker container separately as
 `ghcr.io/agusquartz/image_service:worker-vX.Y.Z` with Linux `amd64` and `arm64`
 variants, plus the moving `worker-latest` tag. The regular image tags continue
 to refer to Core. The same release workflow attaches standalone Core and
@@ -333,7 +333,7 @@ docker buildx build --platform linux/amd64 --target runtime --tag file-infrastru
 docker buildx build --platform linux/arm64 --target runtime --tag file-infrastructure:local-arm64 --load .
 ```
 
-The initial `v0.1.0` baseline contains only a standalone Linux `amd64` binary and checksum; it predates Docker image distribution. For subsequent releases, updating `Cargo.toml` on `main` triggers the Release workflow when the version differs from the previous commit. After creating the GitHub release and its `amd64` assets, that workflow explicitly dispatches the Docker workflow. The Docker workflow builds Linux `amd64` and `arm64` binaries and images, adds the `arm64` release assets, and publishes architecture-specific and multi-architecture GHCR tags. This explicit dispatch is needed because tags created by workflows using `GITHUB_TOKEN` do not trigger ordinary tag-push workflows. Manual version-tag pushes also run the Docker publication workflow directly.
+The published `v0.1.0` baseline contains only a standalone Linux `amd64` binary and checksum; it predates Docker image distribution and worker binaries. For a later release, merge a deliberate version update in `Cargo.toml` to `main`. The Release workflow publishes the `amd64` Core binary and checksum, then explicitly dispatches the Docker workflow. That workflow builds Linux `amd64` and `arm64` Core and worker binaries, adds the remaining release assets, and publishes architecture-specific and multi-architecture GHCR tags. This explicit dispatch is needed because tags created by workflows using `GITHUB_TOKEN` do not trigger ordinary tag-push workflows. Manual version-tag pushes also run the Docker publication workflow directly. The configured pipeline has not yet been exercised by publishing a post-`v0.1.0` release.
 
 The manifest tag lets Docker select the correct image automatically; pull a specific architecture only when needed:
 
@@ -344,7 +344,7 @@ docker pull ghcr.io/agusquartz/image_service:$RELEASE_TAG-linux-amd64
 docker pull ghcr.io/agusquartz/image_service:$RELEASE_TAG-linux-arm64
 ```
 
-Version releases also update `latest`; ordinary pushes and merges do not publish releases. The standalone executables are dynamically linked GNU/Linux binaries built against Debian 12 and need a compatible glibc on the host. The container images use a Debian 13 Distroless runtime, which provides the required runtime libraries while remaining compatible with binaries built against the older Debian 12 glibc baseline. Containers are the more portable option across Linux distributions. Before Docker distribution is merged to `main`, the `v0.1.0` release does not contain GHCR images; versioned container tags appear on subsequent releases.
+Version releases also update `latest`; ordinary pushes and merges that do not change the package version do not publish releases. The standalone executables are dynamically linked GNU/Linux binaries built against Debian 12 and need a compatible glibc on the host. The container images use a Debian 13 Distroless runtime, which provides the required runtime libraries while remaining compatible with binaries built against the older Debian 12 glibc baseline. Containers are the more portable option across Linux distributions. The existing `v0.1.0` release has no GHCR images; versioned container tags are configured for subsequent releases.
 
 After the first image is published, set the GHCR package visibility to **Public** if customers should be able to pull it without registry credentials. Until then, GHCR may require authentication even though the repository itself is public.
 
@@ -393,7 +393,7 @@ not make Core a TLS server or provide per-job storage credentials.
 
 ## Versioned Releases
 
-The current `main` baseline declares version `0.1.0` in `Cargo.toml`. The initial `v0.1.0` release is created by manually running the **Release** GitHub Actions workflow on `main`; it attaches a Linux `amd64` executable and its SHA-256 checksum.
+The published baseline and current package metadata declare version `0.1.0`. The initial `v0.1.0` release was created by manually running the **Release** GitHub Actions workflow on `main`; it attaches a Linux `amd64` executable and its SHA-256 checksum.
 
 For later releases, merge a package-version update in `Cargo.toml` (and the corresponding `Cargo.lock` update, when required) into `main`. GitHub Actions compares the package version with the previous `main` commit and publishes a GitHub Release only when that version changed. Ordinary merges that keep the same version do not publish releases. Release notes are generated from merged pull requests and can be edited on GitHub after publication.
 
@@ -705,8 +705,8 @@ Planned deployment improvements include:
 
 - Docker Compose examples.
 - Systemd guidance.
-- Configurable caching and CDN behavior.
-- Structured logging and metrics.
+- Operational examples for log retention, metrics scraping, and alerting.
+- Backup and restore automation and drills.
 - Storage migration tooling.
 - Direct-to-object-storage upload flows.
 - Additional OpenDAL-backed storage services when required.
